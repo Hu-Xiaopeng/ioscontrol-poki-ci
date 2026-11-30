@@ -34,11 +34,14 @@ enum AskPoki {
 
     static func refresh() {
         guard let app else { return }
-        guard isOn else { app.setHostTools([]); return }
-        guard ModelKeys.hasUsableKey || ModelKeys.selectedProvider == .custom && !ModelKeys.customURL.isEmpty else { app.setHostTools([]); return }
-        app.setHostTools([HostTool(name: "ask_poki", description: description, schemaJSON: schema) { arguments, session, timeLeft in
-            await run(arguments: arguments, session: session, timeLeft: timeLeft)
-        }])
+        // L0 tools are always listed. ask_poki is added only when the owner's model is set up.
+        var tools = LocalTools.all
+        if isOn, ModelKeys.hasUsableKey || ModelKeys.selectedProvider == .custom && !ModelKeys.customURL.isEmpty {
+            tools.append(HostTool(name: "ask_poki", description: description, schemaJSON: schema) { arguments, session, timeLeft in
+                await run(arguments: arguments, session: session, timeLeft: timeLeft)
+            })
+        }
+        app.setHostTools(tools)
     }
 
     static func run(arguments: String, session: String?, timeLeft: Double? = nil) async -> PokiCore.ToolAnswer {

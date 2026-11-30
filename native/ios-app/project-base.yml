@@ -103,6 +103,11 @@ targets:
         NSMicrophoneUsageDescription: Poki listens while you talk to it in Voice, and sends that audio to OpenAI to understand what you ask.
         NSSpeechRecognitionUsageDescription: Poki uses speech recognition for dictation, to transcribe app audio on this iPhone, and to turn your recording into a text task if live voice can’t connect.
         NSScreenCaptureUsageDescription: Poki listens to app audio you choose to share so it can answer questions about it.
+        # L0 tools: the phone answers these from its own data without reading the screen.
+        NSCalendarsFullAccessUsageDescription: Poki reads and writes your calendar so it can answer “what is on this week” and add an event you ask for.
+        NSRemindersFullAccessUsageDescription: Poki reads and writes reminders so it can add or complete one you ask for.
+        NSContactsUsageDescription: Poki searches your contacts so it can find a phone number or email you ask for.
+        NSLocationWhenInUseUsageDescription: Poki uses your location to answer weather questions without a city name.
         # The voice bridge runs on the person's Mac on the local network, over plain HTTP.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
