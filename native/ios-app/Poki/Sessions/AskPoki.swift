@@ -35,7 +35,7 @@ enum AskPoki {
     static func refresh() {
         guard let app else { return }
         // L0 tools are always listed. ask_poki is added only when the owner's model is set up.
-        var tools = LocalTools.all
+        var tools = LocalTools.all + PhotoTools.all
         if isOn, ModelKeys.hasUsableKey || ModelKeys.selectedProvider == .custom && !ModelKeys.customURL.isEmpty {
             tools.append(HostTool(name: "ask_poki", description: description, schemaJSON: schema) { arguments, session, timeLeft in
                 await run(arguments: arguments, session: session, timeLeft: timeLeft)
