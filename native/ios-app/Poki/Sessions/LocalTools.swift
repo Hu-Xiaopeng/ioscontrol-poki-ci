@@ -38,7 +38,7 @@ enum LocalTools {
             "name": UIDevice.current.name,
             "model": UIDevice.current.model,
             "system": "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)",
-            "battery_percent": battery as Any,
+            "battery_percent": battery ?? -1,
             "charging": UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full,
             "locale": Locale.current.identifier,
             "time_zone": tz.identifier,
