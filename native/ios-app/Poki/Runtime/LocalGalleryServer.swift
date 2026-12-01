@@ -472,11 +472,11 @@ final class LocalGalleryServer: @unchecked Sendable {
                     if gate.take() { continuation.resume(throwing: HTTPFailure("image request cancelled")) }
                     return
                 }
-                if let data, !data.isEmpty {
+                let degraded = (info[PHImageResultIsDegradedKey] as? Bool) ?? false
+                if let data, !data.isEmpty, !degraded {
                     if gate.take() { continuation.resume(returning: data) }
                     return
                 }
-                let degraded = (info[PHImageResultIsDegradedKey] as? Bool) ?? false
                 if !degraded, gate.take() {
                     continuation.resume(throwing: HTTPFailure("image data unavailable"))
                 }
