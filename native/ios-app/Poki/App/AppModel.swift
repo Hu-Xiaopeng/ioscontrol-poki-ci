@@ -234,6 +234,7 @@ final class AppModel {
     private let core: LiveCore
     /// Poki Setup's poki-mcp over the USB cable or the same Wi-Fi, beside the relay (issue #609).
     private var localListener: LocalListener?
+    private var galleryServer: LocalGalleryServer?
     private let launcher: RunnerLauncher
     private let pairer: DevicePairing
     private let pairingKeepAlive = KeepAlive()
@@ -452,6 +453,12 @@ final class AppModel {
         localListener = LocalListener(serve: { [weak core] connection, transport in
             await core?.serveLocal(connection, transport: transport, computers: computers)
         }, signingKey: { [host] in try host.signingKey() }, log: { line in Task { @MainActor in log.add("local", line) } })
+        // The gallery answers plain HTTP GETs for thumbnails and previews, so a phone on the same
+        // Wi-Fi can show a grid without base64 inside MCP responses.
+        galleryServer = LocalGalleryServer(identity: { [host] in
+            guard let key = try? host.signingKey() else { return nil }
+            return (base32(key.publicKey), host.accessHashes())
+        }, log: { line in Task { @MainActor in log.add("gallery", line) } })
         // PokiCore asks for a restart after two silent requests in a row. A slow gesture can be one of
         // them while the runner is fine, so the runner is asked first; only a runner that does not
         // answer is started again (each restart costs seconds and flashes the automation banner).
@@ -1287,6 +1294,7 @@ final class AppModel {
         }
         if let relay { core.start(relay: relay) }
         localListener?.start(name: deviceName)
+        galleryServer?.start(name: deviceName)
         idleTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in Task { @MainActor in self?.checkIdle() } }
         openWhileInFront("turned on with Poki in front")
     }
@@ -1397,6 +1405,7 @@ final class AppModel {
         for approval in approvals { ApprovalNotice.clear(approval.id) }
         core.stop()
         localListener?.stop()
+        galleryServer?.stop()
         launcher.stop()
         if setup.loopback == .builtIn, !historyReads { tunnel.disconnect() }
         if automationPath == .runner {
