@@ -7,7 +7,7 @@ import UIKit
 /// They read the library directly (no screen read, no unlock) and answer with one JSON text block;
 /// thumb and original also carry the JPEG as MCP image content.
 enum PhotoTools {
-    static let all: [HostTool] = [albums, search, thumb, original]
+    static let all: [HostTool] = [albums, search, thumb, thumbs, original]
 
     // MARK: photo_albums
 
@@ -148,26 +148,69 @@ enum PhotoTools {
         )
     }
 
+    // MARK: photo_thumbs
+
+    private static let thumbs = HostTool(
+        name: "photo_thumbs",
+        description: "Return local thumbnails for up to six asset IDs from photo_search, in request order. Items without a local thumbnail carry a status instead of an image.",
+        schemaJSON: #"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":6},"size":{"type":"integer","minimum":40,"maximum":160}},"required":["ids"],"additionalProperties":false}"#
+    ) { arguments, _, timeLeft in
+        let args = parse(arguments)
+        guard let ids = args["ids"] as? [String], (1...6).contains(ids.count),
+              ids.allSatisfy({ !$0.isEmpty }) else { return failure("ids must contain 1 to 6 photo IDs") }
+        let size = clamp(int(args["size"]) ?? 160, 40, 160)
+        let deadline = ProcessInfo.processInfo.systemUptime + min(8, max(0, timeLeft ?? 8))
+        // A batch never opens a permission prompt that could outlive its request.
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else {
+            return failure("photo access denied: allow Poki to see photos in iPhone Settings")
+        }
+        let results = await withTaskGroup(of: (Int, PhotoResult).self) { group in
+            for (index, id) in ids.enumerated() {
+                group.addTask {
+                    guard let photo = asset(id) else { return (index, .missing) }
+                    return (index, await request(photo, max: size, mode: .aspectFill, network: false, deadline: deadline))
+                }
+            }
+            var ordered = Array(repeating: PhotoResult.timeout, count: ids.count)
+            for await (index, result) in group { ordered[index] = result }
+            return ordered
+        }
+        var images: [ToolImage] = []
+        var rows: [[String: Any]] = []
+        for (id, result) in zip(ids, results) {
+            var row: [String: Any] = ["id": id, "status": result.status]
+            if case .jpeg(let data, _, _) = result {
+                row["imageIndex"] = images.count
+                images.append(ToolImage(jpeg: data))
+            }
+            rows.append(row)
+        }
+        return PokiCore.ToolAnswer(text: text(["ok": true, "kind": "photo_thumbs", "items": rows]),
+                                   images: images, isError: false)
+    }
+
     // MARK: photo_original
 
     private static let original = HostTool(
         name: "photo_original",
         description: "Return one photo as a larger JPEG (default 1600 px on the long side) for a full-screen preview or saving on the other device. id comes from photo_search. No screen read and no unlock.",
         schemaJSON: #"{"type":"object","properties":{"id":{"type":"string"},"max":{"type":"integer","minimum":400,"maximum":4096}},"required":["id"],"additionalProperties":false}"#
-    ) { arguments, _, _ in
+    ) { arguments, _, timeLeft in
         let args = parse(arguments)
         guard let id = args["id"] as? String, !id.isEmpty else { return failure("id is empty") }
         let max = clamp(int(args["max"]) ?? 1600, 400, 4096)
         guard await access() else { return failure("photo access denied: allow Poki to see photos in iPhone Settings") }
         guard let asset = asset(id) else { return failure("photo not found: \(id)") }
-        guard let image = await image(asset, max: max, mode: .aspectFit) else {
-            return failure("could not read the photo")
+        let deadline = ProcessInfo.processInfo.systemUptime + min(25, Swift.max(0, timeLeft ?? 25))
+        let result = await request(asset, max: max, mode: .aspectFit, network: true, deadline: deadline)
+        guard case .jpeg(let data, let width, let height) = result else {
+            return failure("could not open photo: \(result.status)")
         }
         return PokiCore.ToolAnswer(
             text: text(["ok": true, "kind": "photo_original", "id": id,
-                        "width": Int(image.size.width), "height": Int(image.size.height),
-                        "summary": "原图预览 \(Int(image.size.width))×\(Int(image.size.height))"]),
-            jpeg: image.jpegData(compressionQuality: 0.8),
+                        "width": width, "height": height, "summary": "原图预览 \(width)×\(height)"]),
+            jpeg: data,
             isError: false
         )
     }
@@ -192,6 +235,98 @@ enum PhotoTools {
 
     private static func asset(_ id: String) -> PHAsset? {
         PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
+    }
+
+    private enum PhotoResult: Sendable {
+        case jpeg(Data, Int, Int), cloud, missing, timeout, failed
+
+        var status: String {
+            switch self {
+            case .jpeg: return "ready"
+            case .cloud: return "cloud"
+            case .missing: return "missing"
+            case .timeout: return "timeout"
+            case .failed: return "failed"
+            }
+        }
+    }
+
+    /// PhotoKit can invoke its callback before returning the request ID.
+    private final class PhotoRequest: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<PhotoResult, Never>?
+        private var id: PHImageRequestID?
+        private var result: PhotoResult?
+        private var shouldCancel = false
+
+        func begin(_ waiter: CheckedContinuation<PhotoResult, Never>) -> Bool {
+            lock.lock()
+            if let result {
+                lock.unlock()
+                waiter.resume(returning: result)
+                return false
+            }
+            continuation = waiter
+            lock.unlock()
+            return true
+        }
+
+        func attach(_ id: PHImageRequestID) {
+            lock.lock()
+            if result == nil { self.id = id }
+            let cancel = shouldCancel
+            lock.unlock()
+            if cancel { PHImageManager.default().cancelImageRequest(id) }
+        }
+
+        func finish(_ value: PhotoResult, cancel: Bool = false) {
+            lock.lock()
+            guard result == nil else { lock.unlock(); return }
+            result = value
+            shouldCancel = cancel
+            let waiter = continuation
+            continuation = nil
+            let id = self.id
+            lock.unlock()
+            waiter?.resume(returning: value)
+            if cancel, let id { PHImageManager.default().cancelImageRequest(id) }
+        }
+    }
+
+    private static func request(_ asset: PHAsset, max: Int, mode: PHImageContentMode,
+                                network: Bool, deadline: TimeInterval) async -> PhotoResult {
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        guard remaining.isFinite, remaining > 0 else { return .timeout }
+        let state = PhotoRequest()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { waiter in
+                guard state.begin(waiter) else { return }
+                DispatchQueue.global().asyncAfter(deadline: .now() + remaining) { [weak state] in
+                    state?.finish(.timeout, cancel: true)
+                }
+                let options = PHImageRequestOptions()
+                options.isNetworkAccessAllowed = network
+                options.deliveryMode = network ? .highQualityFormat : .fastFormat
+                options.resizeMode = .fast
+                let id = PHImageManager.default().requestImage(
+                    for: asset, targetSize: CGSize(width: max, height: max), contentMode: mode, options: options
+                ) { image, info in
+                    if info?[PHImageCancelledKey] as? Bool == true { state.finish(.timeout); return }
+                    if !network, info?[PHImageResultIsInCloudKey] as? Bool == true,
+                       image == nil { state.finish(.cloud); return }
+                    if info?[PHImageErrorKey] != nil { state.finish(.failed); return }
+                    if network, info?[PHImageResultIsDegradedKey] as? Bool == true { return }
+                    if let image, let data = image.jpegData(compressionQuality: network ? 0.8 : 0.5) {
+                        state.finish(.jpeg(data, Int(image.size.width), Int(image.size.height)))
+                    } else {
+                        state.finish(.failed)
+                    }
+                }
+                state.attach(id)
+            }
+        } onCancel: {
+            state.finish(.timeout, cancel: true)
+        }
     }
 
     private static func image(_ asset: PHAsset, max: Int, mode: PHImageContentMode) async -> UIImage? {

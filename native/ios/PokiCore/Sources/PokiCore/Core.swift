@@ -625,6 +625,18 @@ public final class PokiCore: @unchecked Sendable {
         return answer(200, reply, session: newSession ?? session)
     }
 
+    /// The `content` array of a `tools/call` answer: the text first, then one image block per
+    /// picture in the order the tool produced it.
+    static func mcpContent(for output: ToolResult) -> [JSON] {
+        mcpContent(text: output.text, images: output.imagePayloads)
+    }
+
+    static func mcpContent(text: String, images: [ToolImage]) -> [JSON] {
+        var content: [JSON] = [["type": "text", "text": .string(text)]]
+        for image in images { content.append(image.mcpContent) }
+        return content
+    }
+
     func rpcError(_ id: JSON?, _ code: Int, _ message: String) -> JSON {
         ["jsonrpc": "2.0", "id": id ?? .null, "error": ["code": .number(Double(code)), "message": .string(message)]]
     }
@@ -668,10 +680,7 @@ public final class PokiCore: @unchecked Sendable {
                 return (result(["content": .array([["type": "text", "text": .string("error: \(refusal) Nothing was sent.")]]), "isError": true]), nil)
             }
             let output = await call(name, args, session: session, answerBy: answerBy)
-            var content: [JSON] = [["type": "text", "text": .string(output.text)]]
-            if let png = output.png { content.append(["type": "image", "data": .string(png.base64EncodedString()), "mimeType": "image/png"]) }
-            else if let jpeg = output.jpeg { content.append(["type": "image", "data": .string(jpeg.base64EncodedString()), "mimeType": "image/jpeg"]) }
-            return (result(["content": .array(content), "isError": .bool(output.isError)]), nil)
+            return (result(["content": .array(Self.mcpContent(for: output)), "isError": .bool(output.isError)]), nil)
         default:
             if isNotification { return (nil, nil) }
             return (rpcError(id, -32601, "Method not found: \(method)"), nil)
@@ -710,7 +719,11 @@ public final class PokiCore: @unchecked Sendable {
     /// A tool's answer for a caller in the app itself (the chat's model loop), without MCP framing.
     public struct ToolAnswer: Sendable {
         public let text: String
-        public let jpeg: Data?
+        /// Every picture in this answer, in the order the tool produced it. Empty for text-only answers.
+        public let images: [ToolImage]
+        /// The first JPEG in `images`, kept for callers written before an answer could carry more
+        /// than one picture. A single-JPEG answer reads exactly as it did before.
+        public var jpeg: Data? { images.first { $0.mimeType == ToolImage.jpegMIME }?.data }
         public let isError: Bool
         public let splitView: SplitViewRead?
         public let splitViewNeedsRead: Bool
@@ -724,8 +737,16 @@ public final class PokiCore: @unchecked Sendable {
         public let numberedScreen: NumberedScreen?
         public let offeredMemories: [MemoryNote]
         public let readApp: String?
+        /// The initializer for the single-picture answers every existing caller makes.
         public init(text: String, jpeg: Data?, isError: Bool, splitView: SplitViewRead? = nil, splitViewNeedsRead: Bool = false, screen: String? = nil, waitingForOwner: Bool = false, automationAuthorizationDeclined: Bool = false, replayedSkills: [String] = [], numberedScreen: NumberedScreen? = nil, offeredMemories: [MemoryNote] = [], readApp: String? = nil) {
-            self.text = text; self.jpeg = jpeg; self.isError = isError; self.splitView = splitView
+            self.init(text: text, images: jpeg.map { [ToolImage(jpeg: $0)] } ?? [], isError: isError, splitView: splitView,
+                      splitViewNeedsRead: splitViewNeedsRead, screen: screen, waitingForOwner: waitingForOwner,
+                      automationAuthorizationDeclined: automationAuthorizationDeclined, replayedSkills: replayedSkills,
+                      numberedScreen: numberedScreen, offeredMemories: offeredMemories, readApp: readApp)
+        }
+        /// The initializer for answers with zero or more pictures, in the order they must be sent.
+        public init(text: String, images: [ToolImage], isError: Bool, splitView: SplitViewRead? = nil, splitViewNeedsRead: Bool = false, screen: String? = nil, waitingForOwner: Bool = false, automationAuthorizationDeclined: Bool = false, replayedSkills: [String] = [], numberedScreen: NumberedScreen? = nil, offeredMemories: [MemoryNote] = [], readApp: String? = nil) {
+            self.text = text; self.images = images; self.isError = isError; self.splitView = splitView
             self.splitViewNeedsRead = splitViewNeedsRead; self.screen = screen; self.waitingForOwner = waitingForOwner
             self.automationAuthorizationDeclined = automationAuthorizationDeclined
             self.replayedSkills = replayedSkills
@@ -743,7 +764,7 @@ public final class PokiCore: @unchecked Sendable {
     public func callTool(_ name: String, arguments: String, localSession: String? = nil, expectedApps: Set<String>? = nil, conversation: String? = nil, localTask: String? = nil, offeredMemoryIDs: Set<String> = [], onActionSucceeded: ActionSucceeded? = nil) async -> ToolAnswer {
         let args = (try? JSON.parse(arguments)) ?? .object([:])
         let output = await call(name, args, session: localSession, local: true, expectedApps: expectedApps, conversation: conversation, localTask: localTask ?? localSession, offeredMemoryIDs: offeredMemoryIDs, onActionSucceeded: onActionSucceeded)
-        return ToolAnswer(text: output.text, jpeg: output.jpeg, isError: output.isError, splitView: output.splitView,
+        return ToolAnswer(text: output.text, images: output.imagePayloads, isError: output.isError, splitView: output.splitView,
                           splitViewNeedsRead: output.splitViewNeedsRead, screen: output.screen, waitingForOwner: output.waitingForOwner,
                           automationAuthorizationDeclined: output.automationAuthorizationDeclined, replayedSkills: output.replayedSkills,
                           numberedScreen: output.numberedScreen, offeredMemories: output.offeredMemories, readApp: output.readApp)
@@ -851,7 +872,7 @@ public final class PokiCore: @unchecked Sendable {
         if let tool = hostTools.value.first(where: { $0.name == name }) {
             // Outside the gate: the app's tool makes its own look and do calls, one at a time as any.
             let answer = await tool.run(args.serialized(), session, answerBy.map { max(0, $0 - now() - 3) })
-            return ToolResult(text: answer.text, jpeg: answer.jpeg, isError: answer.isError)
+            return ToolResult(text: answer.text, jpeg: answer.jpeg, images: answer.images, isError: answer.isError)
         }
         if name == "skills" || name == "routines" {
             // Memory only: no phone input, so it does not wait for a look or do in progress.
@@ -971,10 +992,13 @@ public final class PokiCore: @unchecked Sendable {
         var output = output
         switch choice {
         case .bool(false)?:
-            if output.jpeg != nil { output.jpeg = nil; output.text += "\npicture: left out (picture: false)" }
+            if !output.images.isEmpty || output.jpeg != nil {
+                output.images = []; output.jpeg = nil; output.png = nil
+                output.text += "\npicture: left out (picture: false)"
+            }
         case .string("full")?:
-            if output.jpeg != nil, let png { output.png = png; output.jpeg = nil }
-            else if output.jpeg != nil { output.text += "\npicture: the full-size picture was not kept, so the screen-point one is sent" }
+            if output.images.isEmpty, output.jpeg != nil, let png { output.png = png; output.jpeg = nil }
+            else if output.images.isEmpty, output.jpeg != nil { output.text += "\npicture: the full-size picture was not kept, so the screen-point one is sent" }
         default: break
         }
         return output

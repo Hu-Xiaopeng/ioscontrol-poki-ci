@@ -10,6 +10,9 @@ public struct ToolResult: Sendable {
     /// The read's own PNG at the phone's full pixels, sent in place of the JPEG when the caller asked
     /// for picture: "full" (to save to disk, or to read small text). Issue #609.
     public var png: Data? = nil
+    /// Pictures the answer carries, in order. When set these are the whole list; `jpeg` and `png`
+    /// are the single-picture form older tools still use.
+    public var images: [ToolImage] = []
     public var isError = false
     var splitView: PokiCore.SplitViewRead?
     var splitViewNeedsRead = false
@@ -28,6 +31,14 @@ public struct ToolResult: Sendable {
     var itemPictureSource: ItemPictureSource?
     var freshPNG: Data? = nil
     var observedApp: String? = nil
+    /// The pictures to send, in order: an explicit multi-image answer first, then the single-picture
+    /// fields. PNG still wins over JPEG for the single-picture form, as the MCP answer always chose.
+    var imagePayloads: [ToolImage] {
+        if !images.isEmpty { return images }
+        if let png { return [ToolImage(png: png)] }
+        if let jpeg { return [ToolImage(jpeg: jpeg)] }
+        return []
+    }
 }
 
 struct ScreenEvidence: OptionSet, Sendable {
@@ -2717,7 +2728,7 @@ final class Computer: @unchecked Sendable {
             // The screen it was refused on, so the model sees what it asked for (gym: the declined
             // answer was the one answer without a picture).
             let read = await readAndReply(until: until, full: full, changes: true)
-            return ToolResult(text: text + " Nothing was sent.\n" + read.text, jpeg: read.jpeg, isError: true, freshPNG: read.freshPNG, observedApp: read.observedApp)
+            return ToolResult(text: text + " Nothing was sent.\n" + read.text, jpeg: read.jpeg, images: read.images, isError: true, freshPNG: read.freshPNG, observedApp: read.observedApp)
         }
         return await readAndReply(until: until, full: full, changes: true, did: did, error: text)
     }
