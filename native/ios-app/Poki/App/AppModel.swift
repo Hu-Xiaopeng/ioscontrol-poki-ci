@@ -451,7 +451,7 @@ final class AppModel {
         let log = self.log
         localListener = LocalListener(serve: { [weak core] connection, transport in
             await core?.serveLocal(connection, transport: transport, computers: computers)
-        }, log: { line in Task { @MainActor in log.add("local", line) } })
+        }, signingKey: { [host] in try host.signingKey() }, log: { line in Task { @MainActor in log.add("local", line) } })
         // PokiCore asks for a restart after two silent requests in a row. A slow gesture can be one of
         // them while the runner is fine, so the runner is asked first; only a runner that does not
         // answer is started again (each restart costs seconds and flashes the automation banner).

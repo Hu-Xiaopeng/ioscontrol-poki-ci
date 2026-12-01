@@ -155,6 +155,7 @@ final class LocalLink: @unchecked Sendable {
             guard let frame = try? JSON.parse(text) else { continue }
             switch frame["t"]?.string {
             case "req":
+                guard host?.isTrusted(computer: client.id) == true else { return }
                 guard let id = frame["id"]?.string else { continue }
                 var headers: [String: String] = [:]
                 for (k, v) in frame["headers"]?.object ?? [:] { if let s = v.string { headers[k.lowercased()] = s } }

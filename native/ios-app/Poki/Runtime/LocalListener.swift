@@ -14,72 +14,108 @@ import PokiCore
 final class LocalListener: @unchecked Sendable {
     static let port: NWEndpoint.Port = 47_100
     static let service = "_poki._tcp"
+    static let securePort: NWEndpoint.Port = 47_101
+    static let secureService = "_pokis._tcp"
+    /// The encrypted protocol allows a 24 MiB line; the plaintext limit is in SecureLocalConnection.
+    static let secureMaxLine = 24 << 20
 
     private let queue = DispatchQueue(label: "poki.local-listener")
     private let lock = NSLock()
     /// Guarded by `lock`: `start` and `stop` run on the caller's thread, a failure on `queue`.
     private var listener: NWListener?
+    private var secureListener: NWListener?
     private let serve: @Sendable (WebSocketConnection, LocalTransport) async -> Void
+    private let signingKey: @Sendable () throws -> RelayKey
     private let log: @Sendable (String) -> Void
 
-    init(serve: @escaping @Sendable (WebSocketConnection, LocalTransport) async -> Void, log: @escaping @Sendable (String) -> Void) {
+    init(serve: @escaping @Sendable (WebSocketConnection, LocalTransport) async -> Void,
+         signingKey: @escaping @Sendable () throws -> RelayKey,
+         log: @escaping @Sendable (String) -> Void) {
         self.serve = serve
+        self.signingKey = signingKey
         self.log = log
     }
 
     /// Starts listening; `name` is the Bonjour name computers see (the phone's name).
     func start(name: String) {
-        guard lock.withLock({ listener == nil }) else { return }
+        if lock.withLock({ listener == nil }) {
+            start(port: Self.port, service: Self.service, name: name, secure: false)
+        }
+        if lock.withLock({ secureListener == nil }) {
+            start(port: Self.securePort, service: Self.secureService, name: name, secure: true)
+        }
+    }
+
+    private func start(port: NWEndpoint.Port, service: String, name: String, secure: Bool) {
         do {
             let parameters = NWParameters.tcp
             parameters.allowLocalEndpointReuse = true
             parameters.includePeerToPeer = false
-            let listener = try NWListener(using: parameters, on: Self.port)
-            listener.service = NWListener.Service(name: String(name.prefix(60)), type: Self.service)
-            listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
-            listener.stateUpdateHandler = { [weak self, weak listener, log] state in
+            let listener = try NWListener(using: parameters, on: port)
+            listener.service = NWListener.Service(name: String(name.prefix(60)), type: service)
+            listener.newConnectionHandler = { [weak self] connection in
+                self?.accept(connection, secure: secure)
+            }
+            listener.stateUpdateHandler = { [weak self, weak listener, log, secure] state in
                 switch state {
-                case .ready: log("listening for computers on port \(Self.port.rawValue)")
+                case .ready: log("listening for computers on port \(port.rawValue)\(secure ? " (secure)" : "")")
                 case .failed(let error):
-                    log("local listener failed: \(error)")
+                    log("\(secure ? "secure " : "")local listener failed: \(error)")
                     // A failed listener never listens again: it is let go so the next start makes a new one.
                     listener?.cancel()
                     self?.forget(listener)
                 default: break
                 }
             }
-            lock.withLock { self.listener = listener }
+            lock.withLock { if secure { secureListener = listener } else { self.listener = listener } }
             listener.start(queue: queue)
         } catch {
-            log("local listener could not start: \(error)")
+            log("\(secure ? "secure " : "")local listener could not start: \(error)")
         }
     }
 
     func stop() {
-        let stopped = lock.withLock { () -> NWListener? in
-            defer { listener = nil }
-            return listener
+        let stopped = lock.withLock { () -> (NWListener?, NWListener?) in
+            defer { listener = nil; secureListener = nil }
+            return (listener, secureListener)
         }
-        stopped?.cancel()
+        stopped.0?.cancel()
+        stopped.1?.cancel()
     }
 
     /// Lets go of `failed` if it is still the current listener (a newer one is kept).
     func forget(_ failed: NWListener?) {
-        lock.withLock { if let failed, listener === failed { listener = nil } }
+        lock.withLock {
+            guard let failed else { return }
+            if listener === failed { listener = nil }
+            if secureListener === failed { secureListener = nil }
+        }
     }
 
-    private func accept(_ connection: NWConnection) {
+    private func accept(_ connection: NWConnection, secure: Bool) {
         // The path is known only once the connection is ready; read before, it is nil and Wi-Fi would
         // be taken for USB (and the computer's hello, signed for Wi-Fi, refused).
-        connection.stateUpdateHandler = { [weak self, weak connection] state in
+        connection.stateUpdateHandler = { [weak self, weak connection, signingKey, serve] state in
             guard let self, let connection else { return }
             switch state {
             case .ready:
                 connection.stateUpdateHandler = nil
                 let transport = Self.transport(of: connection.currentPath)
-                self.log("a computer connected over \(transport.rawValue)")
-                let framed = LineConnection(connection)
-                Task { [serve] in await serve(framed, transport) }
+                self.log("a computer connected over \(transport.rawValue)\(secure ? " (secure)" : "")")
+                if secure {
+                    let framed = LineConnection(connection, maxLine: Self.secureMaxLine, strictUTF8: true)
+                    Task {
+                        do {
+                            let socket = try await SecureLocalConnection.accept(socket: framed, key: signingKey())
+                            await serve(socket, transport)
+                        } catch {
+                            framed.close(code: 1008, reason: "secure link failed")
+                        }
+                    }
+                } else {
+                    let framed = LineConnection(connection)
+                    Task { await serve(framed, transport) }
+                }
             case .failed, .cancelled:
                 connection.stateUpdateHandler = nil
                 connection.cancel()
@@ -101,9 +137,15 @@ final class LineConnection: WebSocketConnection, @unchecked Sendable {
     static let maxLine = 17 << 20
     private let connection: NWConnection
     private let lock = NSLock()
+    private let maxLine: Int
+    private let strictUTF8: Bool
     private var buffer = Data()
 
-    init(_ connection: NWConnection) { self.connection = connection }
+    init(_ connection: NWConnection, maxLine: Int = LineConnection.maxLine, strictUTF8: Bool = false) {
+        self.connection = connection
+        self.maxLine = maxLine
+        self.strictUTF8 = strictUTF8
+    }
 
     func send(_ text: String) async throws {
         var data = Data(text.utf8)
@@ -123,6 +165,13 @@ final class LineConnection: WebSocketConnection, @unchecked Sendable {
                 buffer.removeSubrange(buffer.startIndex...end)
                 return Data(line)
             }) {
+                if strictUTF8 {
+                    guard let text = String(data: line, encoding: .utf8) else {
+                        close(code: 1007, reason: "invalid UTF-8")
+                        throw NWError.posix(.EINVAL)
+                    }
+                    return text
+                }
                 return String(decoding: line, as: UTF8.self)
             }
             let chunk: Data = try await withCheckedThrowingContinuation { c in
@@ -133,7 +182,7 @@ final class LineConnection: WebSocketConnection, @unchecked Sendable {
                     c.resume(returning: Data())
                 }
             }
-            let tooLong = lock.withLock { buffer.append(chunk); return buffer.count > Self.maxLine }
+            let tooLong = lock.withLock { buffer.append(chunk); return buffer.count > maxLine }
             if tooLong { close(code: 1009, reason: "line too long"); throw NWError.posix(.EMSGSIZE) }
         }
     }

@@ -22,9 +22,9 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - name: PokiCore photo response regression tests
-        if: github.event_name == 'workflow_dispatch' && github.ref_name == 'feat/ios-album-demo'
-        run: swift test --package-path native/ios/PokiCore --filter 'ToolImagesTests|MCPTests|StatesAdjustTests'
+      - name: PokiCore local transport and photo regression tests
+        if: github.event_name == 'workflow_dispatch'
+        run: swift test --package-path native/ios/PokiCore --filter 'SecureLocalConnectionTests|LocalLinkTests|ToolImagesTests|MCPTests|StatesAdjustTests'
       - id: build
         uses: ./.github/actions/build-ipa
         with:
