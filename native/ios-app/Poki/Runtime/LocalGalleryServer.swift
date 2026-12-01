@@ -288,8 +288,9 @@ final class LocalGalleryServer: @unchecked Sendable {
         let data = try await requestImageData(asset: asset)
         let resource = PHAssetResource.assetResources(for: asset).first
         let uti = resource?.uniformTypeIdentifier ?? ""
-        let contentType = Self.imageContentType(uti)
-        let ext = Self.imageExtension(uti, name: resource?.originalFilename ?? "")
+        let media = Self.imageMedia(data, uti: uti, name: resource?.originalFilename ?? "")
+        let contentType = media.contentType
+        let ext = media.ext
         let total = Int64(data.count)
         switch Self.selectRange(range, total: total) {
         case .invalid:
@@ -600,6 +601,35 @@ final class LocalGalleryServer: @unchecked Sendable {
         case "public.webp": return "image/webp"
         default: return "image/jpeg"
         }
+    }
+
+    /// The original resource name can describe an edited photo's old format. Trust the bytes the
+    /// server is actually about to send, so a JPEG edit is not saved with a `.heic` extension.
+    private static func imageMedia(_ data: Data, uti: String, name: String) -> (contentType: String, ext: String) {
+        if data.count >= 3, data[0] == 0xFF, data[1] == 0xD8, data[2] == 0xFF {
+            return ("image/jpeg", "jpg")
+        }
+        if data.count >= 4, data[0] == 0x89, data[1] == 0x50, data[2] == 0x4E, data[3] == 0x47 {
+            return ("image/png", "png")
+        }
+        if data.count >= 12 {
+            let riff = String(data: data.subdata(in: 0..<4), encoding: .ascii)
+            let webp = String(data: data.subdata(in: 8..<12), encoding: .ascii)
+            if riff == "RIFF", webp == "WEBP" {
+                return ("image/webp", "webp")
+            }
+            let ftyp = String(data: data.subdata(in: 4..<8), encoding: .ascii)
+            if ftyp == "ftyp" {
+                let brand = String(data: data.subdata(in: 8..<12), encoding: .ascii) ?? ""
+                if brand.hasPrefix("hei") || brand.hasPrefix("hev") {
+                    return ("image/heic", "heic")
+                }
+                if brand == "mif1" || brand == "msf1" {
+                    return ("image/heif", "heif")
+                }
+            }
+        }
+        return (imageContentType(uti), imageExtension(uti, name: name))
     }
 
     private static func imageExtension(_ uti: String, name: String) -> String {
