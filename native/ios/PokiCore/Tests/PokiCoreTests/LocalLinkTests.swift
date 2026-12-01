@@ -76,6 +76,22 @@ final class LocalLinkTests: XCTestCase {
         await served.value
     }
 
+    func testRevokingTrustClosesAnExistingLinkBeforeItsNextRequest() async throws {
+        let host = Host(), socket = FakeSocket(), seen = LockedBox<[RelayRequest]>([])
+        host.trusted.value = [base32(computerKey)]
+        let served = Task { await link(host, seen).serve(socket, transport: .wifi) }
+        await expectSoon { socket.sent.count == 1 }
+        socket.push(try hello(for: socket.sent[0], transport: "wifi"))
+        await expectSoon { socket.sent.contains { $0.contains("\"ready\"") } }
+        host.trusted.value = []
+        socket.push((["t": "req", "id": "revoked", "method": "POST", "headers": [:], "body": "{}"] as JSON).serialized())
+        let closed = await eventually { socket.closed }
+        XCTAssertTrue(closed, "revocation must apply to a live local connection")
+        socket.close(code: 1000, reason: "")
+        await served.value
+        XCTAssertTrue(seen.value.isEmpty, "no request may reach PokiCore after revocation")
+    }
+
     func testABadSignatureADeclineOrASignatureForAnotherTransportIsRefusedBeforeAnyRequest() async throws {
         for (tamper, transport, answer) in [(true, "usb", true), (false, "usb", false), (false, "wifi", true)] {
             let host = Host(), seen = LockedBox<[RelayRequest]>([]), socket = FakeSocket()
