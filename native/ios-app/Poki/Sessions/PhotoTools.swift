@@ -54,7 +54,7 @@ enum PhotoTools {
     private static let search = HostTool(
         name: "photo_search",
         description: "Search the iPhone photo library, newest first. days limits the date range (default 30, 0 = all), kind is all/screenshot/favorite/video, album is an album title from photo_albums. Returns asset ids, dates, sizes and paging. No screen read and no unlock.",
-        schemaJSON: #"{"type":"object","properties":{"days":{"type":"integer","minimum":0,"maximum":3650},"limit":{"type":"integer","minimum":1,"maximum":60},"offset":{"type":"integer","minimum":0,"maximum":10000},"kind":{"type":"string","enum":["all","screenshot","favorite","video"]},"album":{"type":"string"}},"additionalProperties":false}"#
+        schemaJSON: #"{"type":"object","properties":{"days":{"type":"integer","minimum":0,"maximum":3650},"limit":{"type":"integer","minimum":1,"maximum":60},"offset":{"type":"integer","minimum":0,"maximum":10000},"kind":{"type":"string","enum":["all","screenshot","favorite","video"]},"album":{"type":"string"},"query":{"type":"string","maxLength":40,"description":"Content search on the phone: 美食/旅行/猫/夜景 and English labels. Uses an on-device Vision index; the first searches index the newest photos in the background."}},"additionalProperties":false}"#
     ) { arguments, _, _ in
         let args = parse(arguments)
         guard await access() else { return failure("photo access denied: allow Poki to see photos in iPhone Settings") }
@@ -63,6 +63,49 @@ enum PhotoTools {
         let offset = clamp(int(args["offset"]) ?? 0, 0, 10000)
         let kind = (args["kind"] as? String) ?? "all"
         let album = (args["album"] as? String) ?? ""
+        let query = ((args["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if !query.isEmpty {
+            let ids = await PhotoSemanticIndex.shared.assets(matching: query, days: days, limit: 600)
+            let progress = await PhotoSemanticIndex.shared.progress()
+            var matched: [PHAsset] = []
+            if !ids.isEmpty {
+                PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).enumerateObjects { asset, _, _ in
+                    switch kind {
+                    case "screenshot" where !asset.mediaSubtypes.contains(.photoScreenshot): return
+                    case "favorite" where !asset.isFavorite: return
+                    case "video" where asset.mediaType != .video: return
+                    default: break
+                    }
+                    matched.append(asset)
+                }
+            }
+            matched.sort { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
+            var items: [[String: Any]] = []
+            var index = min(offset, matched.count)
+            while index < matched.count && items.count < limit {
+                let asset = matched[index]
+                items.append([
+                    "id": asset.localIdentifier,
+                    "date": iso(asset.creationDate ?? Date.distantPast),
+                    "width": asset.pixelWidth,
+                    "height": asset.pixelHeight,
+                    "video": asset.mediaType == .video,
+                    "duration": asset.duration,
+                    "favorite": asset.isFavorite,
+                    "screenshot": asset.mediaSubtypes.contains(.photoScreenshot)
+                ])
+                index += 1
+            }
+            return answer([
+                "ok": true, "kind": "photo_search", "query": query, "total": matched.count,
+                "offset": offset, "next": index, "items": items,
+                "indexed": progress.indexed, "building": progress.building,
+                "summary": progress.building
+                    ? "按内容找到 \(matched.count) 张；正在后台建立索引（已索引 \(progress.indexed) 张），稍等会有更多"
+                    : "按内容找到 \(matched.count) 张，本次返回 \(items.count) 张"
+            ])
+        }
 
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
