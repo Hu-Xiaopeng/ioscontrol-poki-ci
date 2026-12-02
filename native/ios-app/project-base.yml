@@ -107,7 +107,8 @@ targets:
         # L0 tools: the phone answers these from its own data without reading the screen.
         NSCalendarsFullAccessUsageDescription: Poki reads and writes your calendar so it can answer “what is on this week” and add an event you ask for.
         NSRemindersFullAccessUsageDescription: Poki reads and writes reminders so it can add or complete one you ask for.
-        NSContactsUsageDescription: Poki searches your contacts so it can find a phone number or email you ask for.
+        NSContactsUsageDescription: Poki reads and writes your contacts so it can find, add or update a phone number or email you ask for.
+        NSAppleMusicUsageDescription: Poki reads what is playing and controls playback on your iPhone when you ask it to.
         NSLocationWhenInUseUsageDescription: Poki uses your location to answer weather questions without a city name.
         # The voice bridge runs on the person's Mac on the local network, over plain HTTP.
         NSAppTransportSecurity:

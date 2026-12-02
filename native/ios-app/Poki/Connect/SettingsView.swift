@@ -28,7 +28,7 @@ struct SettingsView: View {
 }
 
 enum SettingsRoute: Hashable {
-    case connector(ConnectorSecret), relay, diagnostics, log, activityPreview, memory
+    case connector(ConnectorSecret), relay, localPairing, diagnostics, log, activityPreview, memory
     /// A page under Memory: About You, an app, Recent Updates.
     case memoryPage(MemoryPage)
 }
@@ -42,6 +42,7 @@ struct SettingsDestination: View {
         switch route {
         case .connector(let secret): ConnectorDetail(secret: secret, back: pop)
         case .relay: RelayView(back: pop)
+        case .localPairing: LocalPairingView()
         // Diagnostics pushes its own pages (Log, Live Activity Preview) and pops itself.
         case .diagnostics: DiagnosticsView(path: Binding(get: { [.diagnostics] }, set: { new in
             if new.count > 1, let last = new.last { push(last) } else if new.isEmpty { pop() }
@@ -140,6 +141,9 @@ struct SettingsHome: View {
             }
 
             Section {
+                NavigationLink(value: SettingsRoute.localPairing) {
+                    Label("Direct on Wi-Fi", systemImage: "qrcode")
+                }
                 let done = SetupStep.shown.filter(model.isDone).count
                 let total = SetupStep.shown.count
                 NavigationLink(value: SettingsRoute.relay) {
@@ -191,6 +195,114 @@ struct SettingsHome: View {
             return AppLocalization.text(LocalizedStringResource("Poki cannot access the keychain and has no relay key yet. Reinstall Poki with your signing tool, then reopen Settings."))
         }
         return AppLocalization.text(LocalizedStringResource("Poki couldn’t read its relay key from the keychain (\(error))."))
+    }
+}
+
+/// A QR for the encrypted 47101 control channel. The code carries the iPhone's
+/// public label, not a shared secret; the owner still approves the first computer.
+struct LocalPairingView: View {
+    @Environment(AppModel.self) private var model
+    @State private var copied = false
+    @State private var copiedRemote = false
+
+    private var lanAddress: String? {
+        let addresses = localAddresses().filter {
+            $0.family == AF_INET && !$0.address.hasPrefix("127.")
+        }
+        if let wifi = addresses.first(where: { $0.interface == "en0" }) { return wifi.address }
+        if let hotspot = addresses.first(where: { $0.interface.hasPrefix("bridge") }) { return hotspot.address }
+        return addresses.first(where: {
+            $0.address.hasPrefix("192.168.") || $0.address.hasPrefix("172.") || $0.address.hasPrefix("10.")
+        })?.address
+    }
+
+    /// Tailscale on iOS exposes its address on a utun interface in 100.64.0.0/10.
+    /// It is intentionally shown as a separate remote pairing code, not mixed
+    /// into the same-Wi-Fi code.
+    private var tailscaleAddress: String? {
+        localAddresses().first { item in
+            guard item.family == AF_INET else { return false }
+            let parts = item.address.split(separator: ".")
+            guard parts.count == 4, parts[0] == "100", let second = Int(parts[1]) else { return false }
+            return second >= 64 && second <= 127
+        }?.address
+    }
+
+    private func pairingCode(ip: String) -> String {
+        guard !model.identity.label.isEmpty else { return "" }
+        let name = model.deviceName.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        return "poki://pair?v=1&ip=\(ip)&port=47101&name=\(name)&pin=\(model.identity.label)"
+    }
+
+    private var pairingURL: String {
+        guard let ip = lanAddress else { return "" }
+        return pairingCode(ip: ip)
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                if pairingURL.isEmpty {
+                    Label("Turn on Wi-Fi, then reopen this page to make a pairing code.", systemImage: "wifi.slash")
+                        .foregroundStyle(Color(.secondaryLabel))
+                } else {
+                    if let qr = QRCode.image(pairingURL) {
+                        Image(uiImage: qr).interpolation(.none).resizable().scaledToFit()
+                            .frame(width: 220, height: 220).padding(16)
+                            .frame(maxWidth: .infinity)
+                            .accessibilityLabel(Text("QR code for direct iPhone pairing"))
+                    }
+                    Text(verbatim: pairingURL)
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(Color(.secondaryLabel))
+                        .textSelection(.enabled)
+                    Button(copied ? "Copied" : "Copy Pairing Code", systemImage: copied ? "checkmark" : "doc.on.doc") {
+                        UIPasteboard.general.string = pairingURL
+                        copied = true
+                    }
+                }
+            } header: {
+                Group {
+                    Text("Direct on Wi-Fi")
+                }
+                .settingsHeader()
+            } footer: {
+                Group {
+                    Text("Scan this in IOSControl on the Huawei phone. It contains this iPhone's public identity label, not a shared secret. The first connection still asks you to approve the computer. Works on the same Wi-Fi or when this iPhone provides Personal Hotspot.")
+                }
+                .settingsFooter()
+            }
+            if let remote = tailscaleAddress, remote != lanAddress, !pairingCode(ip: remote).isEmpty {
+                Section {
+                    if let qr = QRCode.image(pairingCode(ip: remote)) {
+                        Image(uiImage: qr).interpolation(.none).resizable().scaledToFit()
+                            .frame(width: 220, height: 220).padding(16)
+                            .frame(maxWidth: .infinity)
+                            .accessibilityLabel(Text("QR code for remote iPhone pairing over Tailscale"))
+                    }
+                    Text(verbatim: pairingCode(ip: remote))
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(Color(.secondaryLabel))
+                        .textSelection(.enabled)
+                    Button(copiedRemote ? "Copied" : "Copy Remote Pairing Code", systemImage: copiedRemote ? "checkmark" : "doc.on.doc") {
+                        UIPasteboard.general.string = pairingCode(ip: remote)
+                        copiedRemote = true
+                    }
+                } header: {
+                    Group {
+                        Text("Remote on Tailscale")
+                    }
+                    .settingsHeader()
+                } footer: {
+                    Group {
+                        Text("Both phones must be signed into the same Tailscale network. This code uses the iPhone’s 100.x address and still requires the first-connection approval. The Huawei side never switches to the public relay automatically.")
+                    }
+                    .settingsFooter()
+                }
+            }
+        }
+        .navigationTitle(AppLocalization.text("Direct on Wi-Fi"))
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

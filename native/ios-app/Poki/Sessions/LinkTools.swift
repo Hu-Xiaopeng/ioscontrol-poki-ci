@@ -2,11 +2,12 @@ import Foundation
 import MapKit
 import PokiCore
 import UIKit
+import Contacts
 
 /// L1 tools that hand work to another app on the phone: open a URL or a Shortcut, and look up
 /// places or a route with MapKit. They need no new entitlement; the session must be in front.
 enum LinkTools {
-    static let all: [HostTool] = [openURL, mapSearch, mapRoute]
+    static let all: [HostTool] = [openURL, mapSearch, mapRoute, placeCall, smsCompose, mapsOpenRoute]
 
     /// Shortcuts, the common apps and the system schemes. Anything else is refused.
     private static let schemes: Set<String> = [
@@ -99,6 +100,259 @@ enum LinkTools {
         }
     }
 
+    /// Opens the system call confirmation UI. It never claims that a call was placed:
+    /// iOS requires the owner to confirm the green call button.
+    private static let placeCall = HostTool(
+        name: "place_call",
+        description: "Resolve a contact name or phone number and open the iPhone call confirmation page. This only opens the dialer; iOS still requires the owner to press the call button. Returns state=dialer_opened, never state=called.",
+        schemaJSON: #"{"type":"object","properties":{"target":{"type":"string","maxLength":120},"contact_id":{"type":"string","maxLength":200}},"required":["target"],"additionalProperties":false}"#
+    ) { arguments, _, _ in
+        let args = parse(arguments)
+        let raw = ((args["target"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return failure("target is empty") }
+        let contactID = (args["contact_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved: ResolvedTarget
+        do {
+            resolved = try await resolveTarget(raw, contactID: contactID)
+        } catch let ambiguous as AmbiguousTarget {
+            let names = ambiguous.candidates
+                .compactMap { $0["name"] as? String }
+                .filter { !$0.isEmpty }
+                .joined(separator: "、")
+            return failureObject([
+                "ok": false,
+                "code": "ambiguous",
+                "error": "找到多个匹配联系人：\(names)。请指定号码或在通讯录里确认后重试。",
+                "candidates": ambiguous.candidates,
+            ])
+        } catch {
+            return failure(error.localizedDescription)
+        }
+        let digits = dialable(resolved.number)
+        guard digits.count >= 3, let url = URL(string: "tel:\(digits)") else {
+            return failure("号码无法拨号：\(resolved.number)")
+        }
+        openAfterResponse(url)
+        return answer([
+            "ok": true, "kind": "call_dialer", "state": "dialer_opened",
+            "target": resolved.name, "number_masked": masked(digits),
+            "summary": "已打开拨打 \(resolved.name)（\(masked(digits))）的确认页；需在 iPhone 上点绿色按钮才会拨出",
+        ])
+    }
+
+    /// Opens the Messages composer with the recipient and body prefilled. It never
+    /// claims that a message was sent: the owner still presses Send.
+    private static let smsCompose = HostTool(
+        name: "sms_compose",
+        description: "Resolve a contact name or phone number and open the iPhone SMS composer with recipient and body prefilled. This only opens the composer; iOS still requires the owner to press Send. Returns state=composer_opened, never state=sent.",
+        schemaJSON: #"{"type":"object","properties":{"target":{"type":"string","maxLength":120},"body":{"type":"string","maxLength":2000},"contact_id":{"type":"string","maxLength":200}},"required":["target"],"additionalProperties":false}"#
+    ) { arguments, _, _ in
+        let args = parse(arguments)
+        let raw = ((args["target"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return failure("target is empty") }
+        let body = ((args["body"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let contactID = (args["contact_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved: ResolvedTarget
+        do {
+            resolved = try await resolveTarget(raw, contactID: contactID)
+        } catch let ambiguous as AmbiguousTarget {
+            let names = ambiguous.candidates
+                .compactMap { $0["name"] as? String }
+                .filter { !$0.isEmpty }
+                .joined(separator: "、")
+            return failureObject([
+                "ok": false,
+                "code": "ambiguous",
+                "error": "找到多个匹配联系人：\(names)。请指定号码或在通讯录里确认后重试。",
+                "candidates": ambiguous.candidates,
+            ])
+        } catch {
+            return failure(error.localizedDescription)
+        }
+        let digits = dialable(resolved.number)
+        guard digits.count >= 3 else { return failure("号码无法发送短信：\(resolved.number)") }
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&?=+#")
+        let encodedBody = body.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+        let urlText = encodedBody.isEmpty ? "sms:\(digits)" : "sms:\(digits)&body=\(encodedBody)"
+        guard let url = URL(string: urlText) else { return failure("短信链接无效") }
+        openAfterResponse(url)
+        let detail = body.isEmpty ? "正文为空" : "已请求预填正文"
+        return answer([
+            "ok": true, "kind": "sms_compose", "state": "composer_opened",
+            "target": resolved.name, "number_masked": masked(digits), "body_requested": !body.isEmpty,
+            "summary": "已打开给 \(resolved.name)（\(masked(digits))）的短信页，\(detail)；需在 iPhone 上点发送",
+        ])
+    }
+
+    /// Opens Maps with a route preview. This does not start turn-by-turn navigation;
+    /// the owner still taps "Go" in Maps.
+    private static let mapsOpenRoute = HostTool(
+        name: "maps_open_route",
+        description: "Open the iPhone Maps app with a route preview to a destination. Optionally computes the expected minutes first. This only opens the route preview; the owner still taps Start in Maps. Returns state=route_opened.",
+        schemaJSON: #"{"type":"object","properties":{"to":{"type":"string","maxLength":200},"from":{"type":"string","maxLength":200},"mode":{"type":"string","enum":["driving","walking","transit"]}},"required":["to"],"additionalProperties":false}"#
+    ) { arguments, _, _ in
+        let args = parse(arguments)
+        let to = ((args["to"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !to.isEmpty else { return failure("destination is empty") }
+        let from = ((args["from"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let mode = (args["mode"] as? String) ?? "driving"
+        let flag = mode == "walking" ? "w" : (mode == "transit" ? "r" : "d")
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&?=+#")
+        let encodedTo = to.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+        let encodedFrom = from.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+        var urlText = "maps://?daddr=\(encodedTo)&dirflg=\(flag)"
+        if !encodedFrom.isEmpty { urlText += "&saddr=\(encodedFrom)" }
+        guard let url = URL(string: urlText) else { return failure("导航链接无效") }
+        let modeText = mode == "walking" ? "步行" : (mode == "transit" ? "公交" : "驾车")
+        var detail = "到 \(to) 的\(modeText)路线"
+        if let minutes = await estimatedMinutes(to: to, from: from, mode: mode) {
+            detail += "，预计 \(minutes) 分钟"
+        }
+        openAfterResponse(url)
+        return answer([
+            "ok": true, "kind": "maps_route", "state": "route_opened",
+            "to": to, "mode": mode,
+            "summary": "已在 iPhone 地图打开\(detail)；需在地图里点开始导航",
+        ])
+    }
+
+    private struct ResolvedTarget {
+        let name: String
+        let number: String
+    }
+
+    private struct AmbiguousTarget: Error {
+        let candidates: [[String: Any]]
+    }
+
+    private static func resolveTarget(_ raw: String, contactID: String?) async throws -> ResolvedTarget {
+        if let contactID, !contactID.isEmpty {
+            let store = CNContactStore()
+            guard await contactsAccess(store) else {
+                throw LinkFailure("通讯录权限未开启：请在 iPhone 设置里允许 Poki 访问通讯录")
+            }
+            let keys: [CNKeyDescriptor] = [
+                CNContactGivenNameKey as CNKeyDescriptor,
+                CNContactFamilyNameKey as CNKeyDescriptor,
+                CNContactOrganizationNameKey as CNKeyDescriptor,
+                CNContactPhoneNumbersKey as CNKeyDescriptor,
+            ]
+            guard let contact = try? store.unifiedContact(withIdentifier: contactID, keysToFetch: keys),
+                  let phone = contact.phoneNumbers.first?.value.stringValue else {
+                throw LinkFailure("没有找到这个联系人的号码")
+            }
+            return ResolvedTarget(name: displayName(contact), number: phone)
+        }
+        if looksLikePhone(raw) {
+            return ResolvedTarget(name: raw, number: raw)
+        }
+        let store = CNContactStore()
+        guard await contactsAccess(store) else {
+            throw LinkFailure("通讯录权限未开启：请在 iPhone 设置里允许 Poki 访问通讯录")
+        }
+        let keys: [CNKeyDescriptor] = [
+            CNContactIdentifierKey as CNKeyDescriptor,
+            CNContactGivenNameKey as CNKeyDescriptor,
+            CNContactFamilyNameKey as CNKeyDescriptor,
+            CNContactOrganizationNameKey as CNKeyDescriptor,
+            CNContactPhoneNumbersKey as CNKeyDescriptor,
+        ]
+        let predicate = CNContact.predicateForContacts(matchingName: raw)
+        let contacts: [CNContact]
+        do {
+            contacts = try store.unifiedContacts(matching: predicate, keysToFetch: keys)
+        } catch {
+            throw LinkFailure("读取通讯录失败：\(error.localizedDescription)")
+        }
+        let withPhones = contacts.filter { !$0.phoneNumbers.isEmpty }
+        guard !withPhones.isEmpty else {
+            throw LinkFailure("通讯录里没有找到有号码的 \(raw)")
+        }
+        if withPhones.count > 1 {
+            let candidates: [[String: Any]] = withPhones.prefix(6).map { contact in
+                var row: [String: Any] = [
+                    "id": contact.identifier,
+                    "name": displayName(contact),
+                ]
+                row["phones"] = contact.phoneNumbers.map { masked(dialable($0.value.stringValue)) }
+                return row
+            }
+            throw AmbiguousTarget(candidates: candidates)
+        }
+        let contact = withPhones[0]
+        return ResolvedTarget(name: displayName(contact), number: contact.phoneNumbers[0].value.stringValue)
+    }
+
+    private static func contactsAccess(_ store: CNContactStore) async -> Bool {
+        switch CNContactStore.authorizationStatus(for: .contacts) {
+        case .authorized:
+            return true
+        case .notDetermined:
+            return await withCheckedContinuation { continuation in
+                store.requestAccess(for: .contacts) { granted, _ in continuation.resume(returning: granted) }
+            }
+        default:
+            return false
+        }
+    }
+
+    private static func displayName(_ contact: CNContact) -> String {
+        let name = [contact.givenName, contact.familyName]
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return name.isEmpty ? contact.organizationName : name
+    }
+
+    private static func looksLikePhone(_ text: String) -> Bool {
+        let allowed = CharacterSet(charactersIn: "+0123456789 -()")
+        guard !text.isEmpty, text.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return false }
+        return text.filter(\.isNumber).count >= 3
+    }
+
+    private static func dialable(_ number: String) -> String {
+        number.filter { $0.isNumber || $0 == "+" }
+    }
+
+    private static func masked(_ number: String) -> String {
+        let digits = number.filter(\.isNumber)
+        guard digits.count > 4 else { return "***" }
+        return "***" + String(digits.suffix(4))
+    }
+
+    /// Let the MCP response leave Poki before iOS suspends it for the target app.
+    private static func openAfterResponse(_ url: URL) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            Task { @MainActor in
+                UIApplication.shared.open(url)
+            }
+        }
+    }
+
+    private static func estimatedMinutes(to: String, from: String, mode: String) async -> Int? {
+        do {
+            let destination = try await placemark(to)
+            let request = MKDirections.Request()
+            if from.isEmpty {
+                request.source = MKMapItem.forCurrentLocation()
+            } else {
+                request.source = MKMapItem(placemark: try await placemark(from))
+            }
+            request.destination = MKMapItem(placemark: destination)
+            request.transportType = transport(mode)
+            let response = try await directions(request)
+            guard let route = response.routes.first else { return nil }
+            return max(1, Int(route.expectedTravelTime / 60))
+        } catch {
+            return nil
+        }
+    }
+
+    private static func transport(_ mode: String) -> MKDirectionsTransportType {
+        mode == "walking" ? .walking : (mode == "transit" ? .transit : .automobile)
+    }
+
     private static func placemark(_ text: String) async throws -> MKPlacemark {
         let request = MKLocalSearch.Request()
         request.naturalLanguageQuery = text
@@ -145,7 +399,10 @@ enum LinkTools {
     }
 
     private static func failure(_ message: String) -> PokiCore.ToolAnswer {
-        let object: [String: Any] = ["ok": false, "error": message]
+        failureObject(["ok": false, "error": message])
+    }
+
+    private static func failureObject(_ object: [String: Any]) -> PokiCore.ToolAnswer {
         let text = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{\"ok\":false}"
         return PokiCore.ToolAnswer(text: text, jpeg: nil, isError: true)

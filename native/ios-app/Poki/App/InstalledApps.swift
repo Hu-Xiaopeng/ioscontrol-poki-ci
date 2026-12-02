@@ -21,7 +21,7 @@ import Foundation
 final class InstalledApps {
     static let shared = InstalledApps()
 
-    struct App: Equatable, Codable {
+    struct App: Equatable, Codable, Sendable {
         var id: String
         var name: String?
         var bundleName: String?
@@ -90,7 +90,7 @@ final class InstalledApps {
 
     /// The phone's list as last read. `fresh` when it was read in the last five minutes; an older one
     /// misses any app installed since, so it only proves what it holds.
-    struct Inventory: Equatable {
+    struct Inventory: Equatable, Sendable {
         var apps: [App]
         var fresh: Bool
         var readAt: Date

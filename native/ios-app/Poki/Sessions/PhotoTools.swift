@@ -7,7 +7,7 @@ import UIKit
 /// They read the library directly (no screen read, no unlock) and answer with one JSON text block;
 /// thumb and original also carry the JPEG as MCP image content.
 enum PhotoTools {
-    static let all: [HostTool] = [albums, search, thumb, thumbs, original]
+    static let all: [HostTool] = [albums, search, thumb, thumbs, original, share, remove]
 
     // MARK: photo_albums
 
@@ -256,6 +256,89 @@ enum PhotoTools {
             jpeg: data,
             isError: false
         )
+    }
+
+    // MARK: photo_share
+
+    private static let share = HostTool(
+        name: "photo_share",
+        description: "Present the iPhone share sheet for one photo. The owner chooses the destination app and contact. Returns state=share_sheet_opened; it does not claim the photo was sent. No screen read and no unlock.",
+        schemaJSON: #"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#
+    ) { arguments, _, timeLeft in
+        let args = parse(arguments)
+        guard let id = args["id"] as? String, !id.isEmpty else { return failure("id is empty") }
+        guard await access() else { return failure("photo access denied: allow Poki to see photos in iPhone Settings") }
+        guard let asset = asset(id) else { return failure("photo not found: \(id)") }
+        guard asset.mediaType == .image else {
+            return failure("photo_share currently supports images, not videos")
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + min(25, Swift.max(0, timeLeft ?? 25))
+        let result = await request(asset, max: 2048, mode: .aspectFit, network: true, deadline: deadline)
+        guard case .jpeg(let data, _, _) = result, let image = UIImage(data: data) else {
+            return failure("could not prepare the photo: \(result.status)")
+        }
+        let opened = await MainActor.run { () -> Bool in
+            guard let scene = UIApplication.shared.connectedScenes
+                    .compactMap({ $0 as? UIWindowScene })
+                    .first(where: { $0.activationState == .foregroundActive }),
+                  let root = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+                return false
+            }
+            var top = root
+            while let presented = top.presentedViewController { top = presented }
+            let controller = UIActivityViewController(activityItems: [image], applicationActivities: nil)
+            if let popover = controller.popoverPresentationController {
+                popover.sourceView = top.view
+                popover.sourceRect = CGRect(
+                    x: top.view.bounds.midX, y: top.view.bounds.midY, width: 1, height: 1)
+                popover.permittedArrowDirections = []
+            }
+            top.present(controller, animated: true)
+            return true
+        }
+        guard opened else {
+            return failure("Poki is not in the foreground; bring Poki forward and retry")
+        }
+        return answer([
+            "ok": true, "kind": "photo_share", "state": "share_sheet_opened", "id": id,
+            "summary": "已打开 iPhone 分享面板，请选择 App 和联系人；尚未发送",
+        ])
+    }
+
+    // MARK: photo_delete
+
+    private static let remove = HostTool(
+        name: "photo_delete",
+        description: "Delete one photo or video from the iPhone library by id. iOS may show its own deletion confirmation. Returns state=deleted only after PhotoKit reports success; it never claims deletion before that. No screen read and no unlock.",
+        schemaJSON: #"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}"#
+    ) { arguments, _, _ in
+        let args = parse(arguments)
+        guard let id = args["id"] as? String, !id.isEmpty else { return failure("id is empty") }
+        guard await access() else { return failure("photo access denied: allow Poki to see photos in iPhone Settings") }
+        guard let asset = asset(id) else { return failure("photo not found: \(id)") }
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                PHPhotoLibrary.shared().performChanges({
+                    PHAssetChangeRequest.deleteAssets([asset] as NSArray)
+                }) { success, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else if success {
+                        continuation.resume(returning: ())
+                    } else {
+                        continuation.resume(throwing: NSError(
+                            domain: "PokiPhotos", code: 1,
+                            userInfo: [NSLocalizedDescriptionKey: "Photos refused the deletion"]))
+                    }
+                }
+            }
+        } catch {
+            return failure("could not delete photo: \(error.localizedDescription)")
+        }
+        return answer([
+            "ok": true, "kind": "photo_delete", "state": "deleted", "id": id,
+            "summary": "已从 iPhone 相册删除照片/视频",
+        ])
     }
 
     // MARK: helpers
