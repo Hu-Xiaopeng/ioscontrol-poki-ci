@@ -3,6 +3,9 @@
 name: iOS IPA
 
 on:
+  push:
+    branches:
+      - feat/ios-direct-lan
   workflow_dispatch:
   # Builds the app from the calling run's commit with a given version (the steps are in .github/actions/build-ipa).
   workflow_call:
