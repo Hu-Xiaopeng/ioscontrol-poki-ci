@@ -79,6 +79,24 @@ test('calendar_query collapses EventKit duplicates and reports the count', () =>
   assert.ok(dedupeAt > 0 && limitAt > dedupeAt, 'limit applies after de-duplication');
 });
 
+test('calendar_query keeps an all-day event that began before now', () => {
+  assert.match(localTools, /static func calendarEventOverlaps/);
+  assert.match(localTools, /row\.end > window\.start && row\.start < window\.end/,
+    'timed events overlap as instants');
+  assert.match(localTools, /calendar\.startOfDay\(for: row\.start\) < window\.lastDay/,
+    'all-day events compare local days');
+  assert.match(localTools, /value: -1, to: window\.firstDay/,
+    'the fetch starts the day before the window so midnight events are candidates');
+  assert.match(localTools, /static func allDayBounds/);
+  assert.match(localTools, /"all_day":\{"type":"boolean"\}/, 'create takes all_day');
+  assert.match(localTools, /event\.isAllDay = allDay/);
+  assert.match(localTools, /static func whenText/);
+  assert.match(localTools, /"12月5日 全天"|dayText\(start\)\) 全天/, 'the summary says 全天');
+  assert.match(localTools, /whenText\(event\.startDate, allDay: event\.isAllDay\)/,
+    'create/update summaries use the all-day wording');
+  assert.match(localTools, /whenText\(start, allDay: allDay\)/, 'delete uses it too');
+});
+
 test('music_play requires an artist and title to match together and never claims unseen playback', () => {
   assert.match(localTools, /static func musicSearchPlans/);
   assert.match(localTools, /MPMediaItemPropertyTitle[\s\S]{0,400}MPMediaItemPropertyArtist/,

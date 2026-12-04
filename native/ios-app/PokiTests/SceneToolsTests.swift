@@ -89,6 +89,70 @@ final class SceneToolsTests: XCTestCase {
         XCTAssertEqual(result.duplicatesRemoved, 1)
     }
 
+    // MARK: calendar_query window (all-day vs timed)
+
+    /// A date on the phone's own calendar, so these tests hold in any time zone.
+    private func local(_ day: Int, _ hour: Int = 0, _ minute: Int = 0) -> Date {
+        Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: day,
+                                                   hour: hour, minute: minute))!
+    }
+
+    private func calendarRow(_ id: String, start: Date, end: Date, allDay: Bool) -> LocalTools.CalendarEventRow {
+        LocalTools.CalendarEventRow(id: id, title: "IOSControl验收", start: start, end: end,
+                                    calendar: "Work", location: "", allDay: allDay)
+    }
+
+    func testTodaysAllDayEventIsInADayQuery() {
+        // The query runs at 02:30, after the event's midnight start: it is still today.
+        let window = LocalTools.calendarWindow(now: local(5, 2, 30), days: 1)
+        let today = calendarRow("A1", start: local(5), end: local(6), allDay: true)
+        XCTAssertTrue(LocalTools.calendarEventOverlaps(today, in: window))
+    }
+
+    func testTomorrowsAllDayEventIsNotInADayQuery() {
+        let window = LocalTools.calendarWindow(now: local(5, 2, 30), days: 1)
+        let tomorrow = calendarRow("A2", start: local(6), end: local(7), allDay: true)
+        XCTAssertFalse(LocalTools.calendarEventOverlaps(tomorrow, in: window))
+    }
+
+    func testAMultiDayAllDayEventIsInTheWindowOnce() {
+        let window = LocalTools.calendarWindow(now: local(5, 2, 30), days: 7)
+        let span = calendarRow("M1", start: local(4), end: local(8), allDay: true)
+        XCTAssertTrue(LocalTools.calendarEventOverlaps(span, in: window))
+        // The same event returned twice by EventKit is still one row.
+        let copy = calendarRow("M2", start: local(4), end: local(8), allDay: true)
+        let deduped = LocalTools.dedupeCalendarEvents([span, copy])
+        XCTAssertEqual(deduped.rows.count, 1)
+        XCTAssertTrue(LocalTools.calendarEventOverlaps(deduped.rows[0], in: window))
+    }
+
+    func testTimedEventsKeepTheirInstantOverlap() {
+        let window = LocalTools.calendarWindow(now: local(5, 2, 30), days: 1)
+        let ongoing = calendarRow("T1", start: local(4, 23), end: local(5, 10), allDay: false)
+        XCTAssertTrue(LocalTools.calendarEventOverlaps(ongoing, in: window))
+        let finished = calendarRow("T2", start: local(5, 0), end: local(5, 1), allDay: false)
+        XCTAssertFalse(LocalTools.calendarEventOverlaps(finished, in: window))
+        let laterToday = calendarRow("T3", start: local(5, 15), end: local(5, 16), allDay: false)
+        XCTAssertTrue(LocalTools.calendarEventOverlaps(laterToday, in: window))
+    }
+
+    func testAnAllDaySummarySaysAllDayInsteadOfMidnight() {
+        XCTAssertEqual(LocalTools.whenText(local(5), allDay: true), "12月5日 全天")
+        XCTAssertEqual(LocalTools.whenText(local(5), allDay: false), "12月5日 00:00")
+    }
+
+    func testAllDayBoundsUseLocalDaysAndAnExclusiveEnd() {
+        let one = LocalTools.allDayBounds(start: local(5, 10), end: local(5, 11))
+        XCTAssertEqual(one.start, local(5))
+        XCTAssertEqual(one.end, local(6))
+        let three = LocalTools.allDayBounds(start: local(5), end: local(7, 9))
+        XCTAssertEqual(three.start, local(5))
+        XCTAssertEqual(three.end, local(7))
+        let noEnd = LocalTools.allDayBounds(start: local(5), end: nil)
+        XCTAssertEqual(noEnd.start, local(5))
+        XCTAssertEqual(noEnd.end, local(6))
+    }
+
     // MARK: music_play matching and honesty
 
     func testArtistAndTitleAreReadFromTheChinesePossessive() {

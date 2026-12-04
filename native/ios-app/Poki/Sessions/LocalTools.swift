@@ -182,6 +182,54 @@ enum LocalTools {
         var allDay: Bool
     }
 
+    /// The window a query covers: the instants it starts and ends at, and the local days those
+    /// instants fall in. A one-day query is today only for an all-day event, so tomorrow's all-day
+    /// event is not part of it while today's (which began at 00:00, before `now`) still is.
+    struct CalendarWindow: Equatable {
+        var start: Date
+        var end: Date
+        var firstDay: Date
+        var lastDay: Date
+    }
+
+    static func calendarWindow(now: Date, days: Int, calendar: Calendar = .current) -> CalendarWindow {
+        let end = calendar.date(byAdding: .day, value: days, to: now) ?? now.addingTimeInterval(Double(days) * 86_400)
+        return CalendarWindow(start: now, end: end,
+                              firstDay: calendar.startOfDay(for: now),
+                              lastDay: calendar.startOfDay(for: end))
+    }
+
+    /// An event is in the window when it overlaps it. A timed event is compared as instants; an
+    /// all-day event by local days — its end is the next day's midnight, so it covers the window's
+    /// first day even when the query starts in the middle of that day.
+    static func calendarEventOverlaps(_ row: CalendarEventRow, in window: CalendarWindow, calendar: Calendar = .current) -> Bool {
+        if row.allDay {
+            return row.end > window.firstDay && calendar.startOfDay(for: row.start) < window.lastDay
+        }
+        return row.end > window.start && row.start < window.end
+    }
+
+    /// EventKit's all-day end is exclusive: the day after the last day. The caller's start and
+    /// optional end name local days (an end on the start day still means a one-day event).
+    static func allDayBounds(start: Date, end: Date?, calendar: Calendar = .current) -> (start: Date, end: Date) {
+        let first = calendar.startOfDay(for: start)
+        var last = calendar.startOfDay(for: end ?? start)
+        if last <= first { last = calendar.date(byAdding: .day, value: 1, to: first) ?? first.addingTimeInterval(86_400) }
+        return (first, last)
+    }
+
+    private static func calendarRow(_ event: EKEvent) -> CalendarEventRow {
+        CalendarEventRow(
+            id: event.eventIdentifier ?? "",
+            title: event.title ?? "",
+            start: event.startDate,
+            end: event.endDate,
+            calendar: event.calendar?.title ?? "",
+            location: event.location ?? "",
+            allDay: event.isAllDay
+        )
+    }
+
     /// EventKit can return the same event more than once (one copy per source, or the same row
     /// twice). A repeated non-empty eventIdentifier is dropped; otherwise rows that agree on title,
     /// start, end, all_day and location are the same event and only the first is kept. Different
@@ -236,26 +284,20 @@ enum LocalTools {
         let limit = clamp(int(args["limit"]) ?? 15, 1, 50)
         let store = EKEventStore()
         guard await eventAccess(store) else { return failure("calendar access denied: allow Poki to see the calendar in iPhone Settings") }
-        let start = Date()
-        let end = Calendar.current.date(byAdding: .day, value: days, to: start) ?? start.addingTimeInterval(7 * 86400)
-        let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
-        let fetched = store.events(matching: predicate).sorted { left, right in
-            if left.startDate != right.startDate { return left.startDate < right.startDate }
-            let leftTitle = left.title ?? "", rightTitle = right.title ?? ""
-            if leftTitle != rightTitle { return leftTitle < rightTitle }
-            return (left.eventIdentifier ?? "") < (right.eventIdentifier ?? "")
+        let window = calendarWindow(now: Date(), days: days)
+        // Fetch from the day before the window: an all-day event that started at midnight today (or
+        // yesterday, when it spans today) must be a candidate before the overlap test decides.
+        let fetchStart = Calendar.current.date(byAdding: .day, value: -1, to: window.firstDay)
+            ?? window.start.addingTimeInterval(-86_400)
+        let predicate = store.predicateForEvents(withStart: fetchStart, end: window.end, calendars: nil)
+        let fetched = store.events(matching: predicate).map(calendarRow).filter {
+            calendarEventOverlaps($0, in: window)
+        }.sorted { left, right in
+            if left.start != right.start { return left.start < right.start }
+            if left.title != right.title { return left.title < right.title }
+            return left.id < right.id
         }
-        let deduped = dedupeCalendarEvents(fetched.map { event in
-            CalendarEventRow(
-                id: event.eventIdentifier ?? "",
-                title: event.title ?? "",
-                start: event.startDate,
-                end: event.endDate,
-                calendar: event.calendar?.title ?? "",
-                location: event.location ?? "",
-                allDay: event.isAllDay
-            )
-        })
+        let deduped = dedupeCalendarEvents(fetched)
         let rows: [[String: Any]] = deduped.rows.prefix(limit).map { event in
             [
                 "id": event.id,
@@ -268,9 +310,10 @@ enum LocalTools {
             ]
         }
         let dedupeNote = deduped.duplicatesRemoved > 0 ? "，已去除 \(deduped.duplicatesRemoved) 个重复日程" : ""
+        let firstWhen = deduped.rows.first.map { whenText($0.start, allDay: $0.allDay) } ?? ""
         let summary = rows.isEmpty
             ? "未来 \(days) 天没有日程"
-            : "未来 \(days) 天有 \(rows.count) 个日程\(dedupeNote)，最近的是 \(rows[0]["title"] as? String ?? "") \(rows[0]["start"] as? String ?? "")"
+            : "未来 \(days) 天有 \(rows.count) 个日程\(dedupeNote)，最近的是 \(rows[0]["title"] as? String ?? "") \(firstWhen)"
         return answer([
             "ok": true, "kind": "calendar", "count": rows.count,
             "raw_count": fetched.count, "duplicates_removed": deduped.duplicatesRemoved,
@@ -282,8 +325,8 @@ enum LocalTools {
 
     private static let calendarCreate = HostTool(
         name: "calendar_create",
-        description: "Create a calendar event. start is ISO 8601 (or yyyy-MM-dd HH:mm); minutes defaults to 60. No screen read and no unlock.",
-        schemaJSON: #"{"type":"object","properties":{"title":{"type":"string"},"start":{"type":"string"},"minutes":{"type":"integer","minimum":1,"maximum":1440},"notes":{"type":"string"},"location":{"type":"string"}},"required":["title","start"],"additionalProperties":false}"#
+        description: "Create a calendar event. start is ISO 8601 (or yyyy-MM-dd HH:mm); minutes defaults to 60. all_day makes it an all-day event over the local day of start (end, when given, names the last day). No screen read and no unlock.",
+        schemaJSON: #"{"type":"object","properties":{"title":{"type":"string"},"start":{"type":"string"},"end":{"type":"string"},"minutes":{"type":"integer","minimum":1,"maximum":1440},"all_day":{"type":"boolean"},"notes":{"type":"string"},"location":{"type":"string"}},"required":["title","start"],"additionalProperties":false}"#
     ) { arguments, _, _ in
         let args = parse(arguments)
         guard let title = (args["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
@@ -293,14 +336,30 @@ enum LocalTools {
             return failure("start is not a date; send ISO 8601, for example 2026-12-01T10:00:00+08:00")
         }
         let minutes = clamp(int(args["minutes"]) ?? 60, 1, 1440)
+        let allDay = bool(args["all_day"]) ?? false
+        let endText = (args["end"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let end: Date? = endText.isEmpty ? nil : parseDate(endText)
+        if !endText.isEmpty, end == nil { return failure("end is not a date; send ISO 8601") }
         let store = EKEventStore()
         guard await eventAccess(store) else { return failure("calendar access denied: allow Poki to see the calendar in iPhone Settings") }
         guard let calendar = store.defaultCalendarForNewEvents else { return failure("no writable calendar on this iPhone") }
         let event = EKEvent(eventStore: store)
         event.calendar = calendar
         event.title = title
-        event.startDate = start
-        event.endDate = start.addingTimeInterval(Double(minutes) * 60)
+        event.isAllDay = allDay
+        if allDay {
+            if let end, end < start { return failure("end is before start") }
+            let bounds = allDayBounds(start: start, end: end)
+            event.startDate = bounds.start
+            event.endDate = bounds.end
+        } else if let end {
+            guard end > start else { return failure("end must be after start") }
+            event.startDate = start
+            event.endDate = end
+        } else {
+            event.startDate = start
+            event.endDate = start.addingTimeInterval(Double(minutes) * 60)
+        }
         if let notes = args["notes"] as? String, !notes.isEmpty { event.notes = notes }
         if let location = args["location"] as? String, !location.isEmpty { event.location = location }
         do {
@@ -310,9 +369,9 @@ enum LocalTools {
         }
         return answer([
             "ok": true, "kind": "calendar", "id": event.eventIdentifier ?? "",
-            "title": title, "start": iso(start), "end": iso(event.endDate),
-            "calendar": calendar.title,
-            "summary": "已加入日历：\(title)，\(human(start))"
+            "title": title, "start": iso(event.startDate), "end": iso(event.endDate),
+            "all_day": event.isAllDay, "calendar": calendar.title,
+            "summary": "已加入日历：\(title)，\(whenText(event.startDate, allDay: event.isAllDay))"
         ])
     }
 
@@ -320,8 +379,8 @@ enum LocalTools {
 
     private static let calendarUpdate = HostTool(
         name: "calendar_update",
-        description: "Update a calendar event by id from calendar_query, or by match title within the next 60 days. Send only the fields that change. No screen read and no unlock.",
-        schemaJSON: #"{"type":"object","properties":{"id":{"type":"string"},"match":{"type":"string"},"title":{"type":"string"},"start":{"type":"string"},"minutes":{"type":"integer","minimum":1,"maximum":1440},"notes":{"type":"string"},"location":{"type":"string"}},"additionalProperties":false}"#
+        description: "Update a calendar event by id from calendar_query, or by match title within the next 60 days. Send only the fields that change; all_day switches an event to or from an all-day event. No screen read and no unlock.",
+        schemaJSON: #"{"type":"object","properties":{"id":{"type":"string"},"match":{"type":"string"},"title":{"type":"string"},"start":{"type":"string"},"end":{"type":"string"},"minutes":{"type":"integer","minimum":1,"maximum":1440},"all_day":{"type":"boolean"},"notes":{"type":"string"},"location":{"type":"string"}},"additionalProperties":false}"#
     ) { arguments, _, _ in
         let args = parse(arguments)
         let id = ((args["id"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -348,13 +407,25 @@ enum LocalTools {
         if let title = (args["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             event.title = title
         }
-        if let startText = args["start"] as? String, !startText.isEmpty {
+        if let allDay = bool(args["all_day"]) { event.isAllDay = allDay }
+        let endText = (args["end"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let end: Date? = endText.isEmpty ? nil : parseDate(endText)
+        if !endText.isEmpty, end == nil { return failure("end is not a date; send ISO 8601") }
+        if event.isAllDay {
+            let start = (args["start"] as? String).flatMap { parseDate($0) } ?? event.startDate ?? Date()
+            let bounds = allDayBounds(start: start, end: end)
+            event.startDate = bounds.start
+            event.endDate = bounds.end
+        } else if let startText = args["start"] as? String, !startText.isEmpty {
             guard let start = parseDate(startText) else {
                 return failure("start is not a date; send ISO 8601")
             }
             let minutes = clamp(int(args["minutes"]) ?? Int(event.endDate.timeIntervalSince(event.startDate) / 60), 1, 1440)
             event.startDate = start
             event.endDate = start.addingTimeInterval(Double(minutes) * 60)
+        } else if let end {
+            guard end > event.startDate else { return failure("end must be after start") }
+            event.endDate = end
         } else if let minutes = int(args["minutes"]) {
             event.endDate = event.startDate.addingTimeInterval(Double(clamp(minutes, 1, 1440)) * 60)
         }
@@ -368,7 +439,8 @@ enum LocalTools {
         return answer([
             "ok": true, "kind": "calendar", "id": event.eventIdentifier ?? id,
             "title": event.title ?? "", "start": iso(event.startDate), "end": iso(event.endDate),
-            "summary": "已更新日程：\(event.title ?? "")，\(human(event.startDate))"
+            "all_day": event.isAllDay,
+            "summary": "已更新日程：\(event.title ?? "")，\(whenText(event.startDate, allDay: event.isAllDay))"
         ])
     }
 
@@ -403,6 +475,7 @@ enum LocalTools {
         }
         let title = event.title ?? ""
         let start = event.startDate ?? Date()
+        let allDay = event.isAllDay
         do {
             try store.remove(event, span: .thisEvent, commit: true)
         } catch {
@@ -410,8 +483,8 @@ enum LocalTools {
         }
         return answer([
             "ok": true, "kind": "calendar", "id": event.eventIdentifier ?? id,
-            "title": title,
-            "summary": "已删除日程：\(title)，\(human(start))"
+            "title": title, "all_day": allDay,
+            "summary": "已删除日程：\(title)，\(whenText(start, allDay: allDay))"
         ])
     }
 
@@ -1362,7 +1435,7 @@ enum LocalTools {
 
     private static func eventCandidates(_ events: [EKEvent]) -> String {
         events.prefix(5).map {
-            "\($0.title ?? "") \(human($0.startDate ?? Date()))"
+            "\($0.title ?? "") \(whenText($0.startDate ?? Date(), allDay: $0.isAllDay))"
         }.joined(separator: "、")
     }
 
@@ -1633,6 +1706,21 @@ enum LocalTools {
         return nil
     }
 
+    /// A JSON boolean, also from the strings and numbers a model sometimes sends instead.
+    private static func bool(_ value: Any?) -> Bool? {
+        if let value = value as? Bool { return value }
+        if let value = value as? Int { return value != 0 }
+        if let value = value as? Double { return value != 0 }
+        if let value = value as? String {
+            switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "true", "1", "yes": return true
+            case "false", "0", "no": return false
+            default: return nil
+            }
+        }
+        return nil
+    }
+
     private static func double(_ value: Any?) -> Double? {
         if let n = value as? Double { return n }
         if let n = value as? Int { return Double(n) }
@@ -1712,5 +1800,18 @@ enum LocalTools {
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = "M月d日 HH:mm"
         return formatter.string(from: date)
+    }
+
+    /// "12月5日" for an all-day event's day.
+    private static func dayText(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日"
+        return formatter.string(from: date)
+    }
+
+    /// An all-day event reads "12月5日 全天" rather than a midnight clock time.
+    static func whenText(_ start: Date, allDay: Bool) -> String {
+        allDay ? "\(dayText(start)) 全天" : human(start)
     }
 }
