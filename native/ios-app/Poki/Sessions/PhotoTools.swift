@@ -81,6 +81,11 @@ enum PhotoTools {
                 }
             }
             matched.sort { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
+            // A first content search indexes in the background: zero results then means "not yet",
+            // not "no match". Once the index is built, no match is a failure the caller can show.
+            if matched.isEmpty, !progress.building {
+                return failure("no photos match \"\(query)\" on this iPhone; try another word or a wider days range", code: "no_match")
+            }
             var items: [[String: Any]] = []
             var index = min(offset, matched.count)
             while index < matched.count && items.count < limit {
@@ -138,7 +143,7 @@ enum PhotoTools {
                 }
             }
             if collection == nil {
-                collection = PHAssetCollection.fetchAssetCollections(with: .smartAlbum, subtype: .smartAlbumUserLibrary, options: nil).firstObject
+                return failure("no photo album named \"\(album)\"", code: "no_match")
             }
         }
         let result: PHFetchResult<PHAsset> = collection.map { PHAsset.fetchAssets(in: $0, options: options) }
@@ -195,29 +200,46 @@ enum PhotoTools {
 
     private static let thumbs = HostTool(
         name: "photo_thumbs",
-        description: "Return local thumbnails for up to six asset IDs from photo_search, in request order. Items without a local thumbnail carry a status instead of an image.",
-        schemaJSON: #"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":6},"size":{"type":"integer","minimum":40,"maximum":160}},"required":["ids"],"additionalProperties":false}"#
+        description: "Return local thumbnails for up to 60 asset IDs from photo_search, in request order. Every requested id keeps its slot: ready items point at an image block through imageIndex, and cloud/missing/timeout items carry a status instead of an image. A batch where no image could be read answers ok=false. No screen read and no unlock.",
+        schemaJSON: #"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":60},"size":{"type":"integer","minimum":40,"maximum":160}},"required":["ids"],"additionalProperties":false}"#
     ) { arguments, _, timeLeft in
         let args = parse(arguments)
-        guard let ids = args["ids"] as? [String], (1...6).contains(ids.count),
-              ids.allSatisfy({ !$0.isEmpty }) else { return failure("ids must contain 1 to 6 photo IDs") }
+        guard let ids = args["ids"] as? [String], (1...60).contains(ids.count),
+              ids.allSatisfy({ !$0.isEmpty }) else { return failure("ids must contain 1 to 60 photo IDs") }
         let size = clamp(int(args["size"]) ?? 160, 40, 160)
-        let deadline = ProcessInfo.processInfo.systemUptime + min(8, max(0, timeLeft ?? 8))
+        let deadline = ProcessInfo.processInfo.systemUptime + min(12, max(3, timeLeft ?? 12))
         // A batch never opens a permission prompt that could outlive its request.
         let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard status == .authorized || status == .limited else {
             return failure("photo access denied: allow Poki to see photos in iPhone Settings")
         }
-        let results = await withTaskGroup(of: (Int, PhotoResult).self) { group in
-            for (index, id) in ids.enumerated() {
+        // Six PhotoKit requests at a time: a 60-tile first screen arrives in about ten waves
+        // instead of sixty requests competing for the image pipeline.
+        let concurrent = 6
+        var results = Array(repeating: PhotoResult.timeout, count: ids.count)
+        var next = 0
+        await withTaskGroup(of: (Int, PhotoResult).self) { group in
+            while next < min(concurrent, ids.count) {
+                let index = next
+                let id = ids[index]
                 group.addTask {
                     guard let photo = asset(id) else { return (index, .missing) }
                     return (index, await request(photo, max: size, mode: .aspectFill, network: false, deadline: deadline))
                 }
+                next += 1
             }
-            var ordered = Array(repeating: PhotoResult.timeout, count: ids.count)
-            for await (index, result) in group { ordered[index] = result }
-            return ordered
+            while let finished = await group.next() {
+                results[finished.0] = finished.1
+                if next < ids.count {
+                    let follow = next
+                    let id = ids[follow]
+                    group.addTask {
+                        guard let photo = asset(id) else { return (follow, .missing) }
+                        return (follow, await request(photo, max: size, mode: .aspectFill, network: false, deadline: deadline))
+                    }
+                    next += 1
+                }
+            }
         }
         var images: [ToolImage] = []
         var rows: [[String: Any]] = []
@@ -229,7 +251,11 @@ enum PhotoTools {
             }
             rows.append(row)
         }
-        return PokiCore.ToolAnswer(text: text(["ok": true, "kind": "photo_thumbs", "items": rows]),
+        guard !images.isEmpty else {
+            return failure("no thumbnails could be read for the \(ids.count) requested photos; the library may be empty, iCloud-only or access was revoked", code: "no_match")
+        }
+        return PokiCore.ToolAnswer(text: text(["ok": true, "kind": "photo_thumbs", "count": rows.count,
+                                               "ready": images.count, "items": rows]),
                                    images: images, isError: false)
     }
 
@@ -489,8 +515,10 @@ enum PhotoTools {
         PokiCore.ToolAnswer(text: text(object), jpeg: nil, isError: false)
     }
 
-    private static func failure(_ message: String) -> PokiCore.ToolAnswer {
-        PokiCore.ToolAnswer(text: text(["ok": false, "error": message]), jpeg: nil, isError: true)
+    private static func failure(_ message: String, code: String? = nil) -> PokiCore.ToolAnswer {
+        var object: [String: Any] = ["ok": false, "error": message]
+        if let code { object["code"] = code }
+        return PokiCore.ToolAnswer(text: text(object), jpeg: nil, isError: true)
     }
 
     private static func int(_ value: Any?) -> Int? {

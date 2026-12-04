@@ -32,12 +32,23 @@ final class LocalGalleryServer: @unchecked Sendable {
     private var videoOrder: [String] = []
     private let videoDirectory: URL
 
+    /// Thumbnails and previews are small and asked for again as a grid scrolls back, so the last
+    /// few hundred live in memory. A 60-tile first screen also asks for 60 connections at once:
+    /// the gate keeps at most eight PhotoKit renders running, and an in-flight table makes two
+    /// requests for the same image share one render.
+    private let imageCache = NSCache<NSString, NSData>()
+    private let imageGate = GalleryGate(limit: 8)
+    private let inflightLock = NSLock()
+    private var inflight: [String: Task<Data?, Never>] = [:]
+
     init(identity: @escaping @Sendable () -> (phone: String, hashes: [String])?,
          log: @escaping @Sendable (String) -> Void) {
         self.identity = identity
         self.log = log
         self.videoDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("poki-gallery-\(UUID().uuidString)", isDirectory: true)
+        imageCache.countLimit = 512
+        imageCache.totalCostLimit = 64 << 20
     }
 
     func start(name: String) {
@@ -158,7 +169,7 @@ final class LocalGalleryServer: @unchecked Sendable {
                                    low: route == "thumb" ? 32 : 320,
                                    high: route == "thumb" ? 512 : 2048)
             let preview = route == "preview"
-            guard let jpeg = await Self.jpeg(asset, max: width, quality: preview ? 0.85 : 0.8, local: !preview) else {
+            guard let jpeg = await cachedJPEG(asset, max: width, quality: preview ? 0.85 : 0.8, local: !preview) else {
                 return Response(code: 404)
             }
             var response = Response()
@@ -504,6 +515,36 @@ final class LocalGalleryServer: @unchecked Sendable {
 
     /// A thumbnail comes from the phone itself (`local`), so the grid never waits on iCloud; a
     /// preview may download the original when it is only in the cloud.
+    ///
+    /// A cached render shared by every connection asking for the same image. Requests past the
+    /// gate wait their turn, so sixty tile loads move through PhotoKit eight at a time and a
+    /// repeated request (a scroll back, the other phone's preview) is answered from memory.
+    private func cachedJPEG(_ asset: PHAsset, max: Int, quality: CGFloat, local: Bool) async -> Data? {
+        let key = "\(asset.localIdentifier)|\(max)|\(Int((quality * 100).rounded()))|\(local ? 1 : 0)"
+        if let cached = imageCache.object(forKey: key as NSString) { return cached as Data }
+        let identifier = asset.localIdentifier
+        let task: Task<Data?, Never> = inflightLock.withLock { () -> Task<Data?, Never> in
+            if let existing = inflight[key] { return existing }
+            let created = Task<Data?, Never> {
+                await imageGate.acquire()
+                var data: Data?
+                if let photo = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).firstObject {
+                    data = await Self.jpeg(photo, max: max, quality: quality, local: local)
+                }
+                await imageGate.release()
+                return data
+            }
+            inflight[key] = created
+            return created
+        }
+        let data = await task.value
+        inflightLock.withLock { inflight[key] = nil }
+        if let data {
+            imageCache.setObject(data as NSData, forKey: key as NSString, cost: data.count)
+        }
+        return data
+    }
+
     private static func jpeg(_ asset: PHAsset, max: Int, quality: CGFloat, local: Bool) async -> Data? {
         let size = CGSize(width: max, height: max)
         return await withCheckedContinuation { continuation in
@@ -673,6 +714,32 @@ final class LocalGalleryServer: @unchecked Sendable {
 private struct HTTPFailure: Error, CustomStringConvertible {
     let description: String
     init(_ description: String) { self.description = description }
+}
+
+/// A fixed number of render slots. A waiting request takes over the slot of the one that ends,
+/// so the count never drifts above the limit.
+private actor GalleryGate {
+    private let limit: Int
+    private var active = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    init(limit: Int) { self.limit = limit }
+
+    func acquire() async {
+        if active < limit {
+            active += 1
+            return
+        }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        if waiters.isEmpty {
+            active = max(0, active - 1)
+        } else {
+            waiters.removeFirst().resume()
+        }
+    }
 }
 
 /// Resumes one continuation from whichever comes first: the photo, the timeout, or a cancel.

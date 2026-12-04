@@ -29,11 +29,14 @@ enum LinkTools {
         guard schemes.contains(scheme) else {
             return failure("scheme \(scheme) is not allowed; use shortcuts, maps, tel, sms, mailto or https")
         }
-        let opened = await MainActor.run { () -> Bool in
-            UIApplication.shared.open(url)
-            return true
+        // iOS answers whether it accepted the URL. A refused open (wrong app state, no handler) must
+        // not read as "handed over".
+        guard await open(url) else {
+            return failure("iOS 没有打开 \(scheme) 链接：\(raw)。请确认 Poki 在前台、目标 App 已安装，然后重试",
+                           code: "open_failed")
         }
-        return answer(["ok": opened, "opened": raw, "summary": "已交给 \(scheme) 处理"])
+        return answer(["ok": true, "opened": raw, "confirmed": "ios_open_accepted",
+                       "summary": "已交给 \(scheme) 处理"])
     }
 
     private static let mapSearch = HostTool(
@@ -132,9 +135,12 @@ enum LinkTools {
         guard digits.count >= 3, let url = URL(string: "tel:\(digits)") else {
             return failure("号码无法拨号：\(resolved.number)")
         }
-        openAfterResponse(url)
+        guard await open(url) else {
+            return failure("iOS 没有接受拨号链接，电话确认页没有打开。请先在 iPhone 上打开 Poki 并保持在前台，再重试",
+                           code: "dialer_unconfirmed")
+        }
         return answer([
-            "ok": true, "kind": "call_dialer", "state": "dialer_opened",
+            "ok": true, "kind": "call_dialer", "state": "dialer_opened", "confirmed": "ios_open_accepted",
             "target": resolved.name, "number_masked": masked(digits),
             "summary": "已打开拨打 \(resolved.name)（\(masked(digits))）的确认页；需在 iPhone 上点绿色按钮才会拨出",
         ])
@@ -176,10 +182,13 @@ enum LinkTools {
         let encodedBody = body.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
         let urlText = encodedBody.isEmpty ? "sms:\(digits)" : "sms:\(digits)&body=\(encodedBody)"
         guard let url = URL(string: urlText) else { return failure("短信链接无效") }
-        openAfterResponse(url)
+        guard await open(url) else {
+            return failure("iOS 没有接受短信链接，短信页没有打开。请先在 iPhone 上打开 Poki 并保持在前台，再重试",
+                           code: "composer_unconfirmed")
+        }
         let detail = body.isEmpty ? "正文为空" : "已请求预填正文"
         return answer([
-            "ok": true, "kind": "sms_compose", "state": "composer_opened",
+            "ok": true, "kind": "sms_compose", "state": "composer_opened", "confirmed": "ios_open_accepted",
             "target": resolved.name, "number_masked": masked(digits), "body_requested": !body.isEmpty,
             "summary": "已打开给 \(resolved.name)（\(masked(digits))）的短信页，\(detail)；需在 iPhone 上点发送",
         ])
@@ -210,9 +219,12 @@ enum LinkTools {
         if let minutes = await estimatedMinutes(to: to, from: from, mode: mode) {
             detail += "，预计 \(minutes) 分钟"
         }
-        openAfterResponse(url)
+        guard await open(url) else {
+            return failure("iOS 没有接受地图链接，路线页没有打开。请先在 iPhone 上打开 Poki 并保持在前台，再重试",
+                           code: "route_unconfirmed")
+        }
         return answer([
-            "ok": true, "kind": "maps_route", "state": "route_opened",
+            "ok": true, "kind": "maps_route", "state": "route_opened", "confirmed": "ios_open_accepted",
             "to": to, "mode": mode,
             "summary": "已在 iPhone 地图打开\(detail)；需在地图里点开始导航",
         ])
@@ -321,12 +333,23 @@ enum LinkTools {
         return "***" + String(digits.suffix(4))
     }
 
-    /// Let the MCP response leave Poki before iOS suspends it for the target app.
-    private static func openAfterResponse(_ url: URL) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+    /// Asks iOS to open `url` and waits for its answer: true only when the system accepted the URL
+    /// (the target app or system confirmation is being brought up). The old code deferred the open
+    /// and reported success without ever hearing back, so a refused `tel:` read as a dialer opening.
+    /// A backgrounded app cannot open URLs at all: that is answered at once instead of waiting on a
+    /// completion iOS may never send, and a 4 s cap keeps a silent system from holding the tool open.
+    private static func open(_ url: URL) async -> Bool {
+        let state = await MainActor.run { UIApplication.shared.applicationState }
+        guard state != .background else { return false }
+        let answer = OpenAnswer()
+        return await withCheckedContinuation { continuation in
+            guard answer.begin(continuation) else { return }
             Task { @MainActor in
-                UIApplication.shared.open(url)
+                UIApplication.shared.open(url, options: [:]) { opened in
+                    answer.finish(opened)
+                }
             }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 4) { answer.finish(false) }
         }
     }
 
@@ -398,8 +421,10 @@ enum LinkTools {
         return PokiCore.ToolAnswer(text: text, jpeg: nil, isError: false)
     }
 
-    private static func failure(_ message: String) -> PokiCore.ToolAnswer {
-        failureObject(["ok": false, "error": message])
+    private static func failure(_ message: String, code: String? = nil) -> PokiCore.ToolAnswer {
+        var object: [String: Any] = ["ok": false, "error": message]
+        if let code { object["code"] = code }
+        return failureObject(object)
     }
 
     private static func failureObject(_ object: [String: Any]) -> PokiCore.ToolAnswer {
@@ -413,4 +438,29 @@ private struct LinkFailure: Error, LocalizedError {
     let message: String
     init(_ message: String) { self.message = message }
     var errorDescription: String? { message }
+}
+
+/// Resumes the openURL continuation once: iOS's completion, or the timeout, whichever speaks first.
+private final class OpenAnswer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var result: Bool?
+
+    func begin(_ waiter: CheckedContinuation<Bool, Never>) -> Bool {
+        lock.lock()
+        if let result { lock.unlock(); waiter.resume(returning: result); return false }
+        continuation = waiter
+        lock.unlock()
+        return true
+    }
+
+    func finish(_ value: Bool) {
+        lock.lock()
+        guard result == nil else { lock.unlock(); return }
+        result = value
+        let waiter = continuation
+        continuation = nil
+        lock.unlock()
+        waiter?.resume(returning: value)
+    }
 }

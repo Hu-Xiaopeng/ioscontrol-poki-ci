@@ -53,6 +53,30 @@ final class AppNamesTests: XCTestCase {
         XCTAssertEqual(launched(wda), ["com.example.shop"])
     }
 
+    /// iOS 27's private install check answers nothing and a phone-only setup has no computer's app
+    /// list: an explicit bundle id must still reach the runner, which refuses it when it is missing.
+    func testAnExplicitBundleIdLaunchesWhenThePhoneCannotListApps() async {
+        let (core, wda) = core()
+        _ = await core.call("look", [:])
+        let result = await core.call("do", ["actions": [["launch": "com.tencent.xin"]]])
+        XCTAssertFalse(result.isError, result.text)
+        XCTAssertEqual(launched(wda), ["com.tencent.xin"])
+
+        // The same id through a path step.
+        let pathResult = await core.call("do", ["actions": [["path": ["steps": [["launch": "com.tencent.xin"]]]]]])
+        XCTAssertFalse(pathResult.isError, pathResult.text)
+        XCTAssertEqual(launched(wda), ["com.tencent.xin", "com.tencent.xin"])
+    }
+
+    func testOnlyARealBundleIdShapeSkipsTheNameLookup() {
+        XCTAssertTrue(Computer.looksLikeBundleID("com.tencent.xin"))
+        XCTAssertTrue(Computer.looksLikeBundleID("com.apple.MobileSMS"))
+        XCTAssertFalse(Computer.looksLikeBundleID("tutti.ch"), "two parts are an ordinary word with a dot")
+        XCTAssertFalse(Computer.looksLikeBundleID("A.B.C"), "initials with dots are not an id")
+        XCTAssertFalse(Computer.looksLikeBundleID("微信"))
+        XCTAssertFalse(Computer.looksLikeBundleID("com.example.missing app"))
+    }
+
     func testALaunchFailureReportsWhichBatchActionsWereSent() async {
         let (core, wda) = core()
         _ = await core.call("look", [:])

@@ -1194,11 +1194,22 @@ final class Computer: @unchecked Sendable {
         ActionFailure(message: "do: no app named \"\(name)\" is known on this phone; nothing was sent. Give its bundle id. To search from the Home Screen, send {button: \"home\"} by itself. Use the returned screen to swipe down, then type the app's name and tap its result.", delivery: .notSent)
     }
 
+    /// "com.tencent.xin": reverse-DNS, three parts or more, each of ASCII letters, digits or hyphens
+    /// and at least one longer than a letter, so initials with dots ("A.B.C") are not ids.
+    static func looksLikeBundleID(_ text: String) -> Bool {
+        let parts = text.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count >= 3 && text.count <= 155 && parts.contains { $0.count > 1 }
+            && parts.allSatisfy { !$0.isEmpty && $0.unicodeScalars.allSatisfy { ($0.isASCII && CharacterSet.alphanumerics.contains($0)) || $0 == "-" } }
+    }
+
     private func installedLaunchBundle(_ given: String) throws -> String {
-        guard let bundle = config.resolveInstalledApp(given) else {
-            throw unknownApp(given.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        return bundle
+        let text = given.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let bundle = config.resolveInstalledApp(text) { return bundle }
+        // An explicit bundle id needs no lookup: the host may have no app list at all (iOS 27's
+        // private install check returns nothing), and the runner's launch is the real check. A name
+        // the host does not know is still refused here, before anything is sent.
+        if Self.looksLikeBundleID(text) { return text }
+        throw unknownApp(text)
     }
 
     private func resolvingLaunchNames(_ action: JSON) throws -> JSON {

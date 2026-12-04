@@ -40,7 +40,13 @@ final class InstalledApps {
     static let cacheMaxAge: TimeInterval = 30 * 86_400
 
     init() {
-        if let saved = Self.savedList() { publish(saved, current: false) }
+        // The kept list is a real answer, just an older one: record it as the last read so tools
+        // (app_list, find_app, launch preflight) work when the phone's live list cannot be read,
+        // and keep its age so nothing claims an app installed since is missing.
+        if let saved = Self.savedList() {
+            publish(saved, current: false)
+            last = (apps: saved, at: Self.savedAt ?? Date.distantPast)
+        }
     }
 
     private static func savedList() -> [App]? {
@@ -48,6 +54,11 @@ final class InstalledApps {
         guard let written = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { return nil }
         guard Date().timeIntervalSince(written) < cacheMaxAge else { try? FileManager.default.removeItem(at: file); return nil }
         return (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([App].self, from: $0) }
+    }
+
+    /// When the kept list was written, so an answer can say how old it is.
+    private static var savedAt: Date? {
+        (try? cacheFile.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
     }
 
     /// The list goes to the names, icons and capsules (DynamicApps), and to the file when `save`.

@@ -882,7 +882,21 @@ public final class PokiCore: @unchecked Sendable {
             computer.lastCallTook = now() - received
             return result
         }
-        guard name == "look" || name == "do" else { return ToolResult(text: "unknown tool \(name); the tools are \((listedTools.compactMap { $0["name"]?.string } + hostTools.value.map(\.name)).joined(separator: ", "))", jpeg: nil, isError: true) }
+        guard name == "look" || name == "do" else {
+            // A client can still call a tool this build does not have (an older phone, a typo, a
+            // connector's cached catalog). Answer with structured data — code, the name it sent,
+            // and the tools that do exist — so the caller can correct itself instead of parsing a
+            // prose sentence.
+            let available = listedTools.compactMap { $0["name"]?.string } + hostTools.value.map(\.name)
+            let payload = JSON.object([
+                "ok": .bool(false),
+                "code": .string("unknown_tool"),
+                "error": .string("unknown tool \(name); this iPhone build does not expose it"),
+                "tool": .string(name),
+                "available_tools": .array(available.map { .string($0) })
+            ])
+            return ToolResult(text: payload.serialized(), jpeg: nil, isError: true)
+        }
         let actions = args["actions"]?.array ?? []
         if name == "do", args["actions"]?.array == nil || actions.count > 20 || actions.contains(where: { $0.object == nil }) {
             return ToolResult(text: "error: actions must be an array of 0 to 20 action objects; nothing was sent.", jpeg: nil, isError: true)

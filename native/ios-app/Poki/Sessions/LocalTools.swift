@@ -67,18 +67,18 @@ enum LocalTools {
 
     private static let appList = HostTool(
         name: "app_list",
-        description: "List installed apps Poki knows on this iPhone, with bundle id and name. No screen read and no unlock.",
+        description: "List installed apps Poki knows on this iPhone, with bundle id and name. The phone's live list is used when it is reachable; otherwise the last list it read is answered with fresh=false. No screen read and no unlock.",
         schemaJSON: #"{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":200}},"additionalProperties":false}"#
     ) { arguments, _, _ in
         let args = parse(arguments)
         let limit = clamp(int(args["limit"]) ?? 80, 1, 200)
-        let apps: [InstalledApps.App]? = await Task { @MainActor in
-            guard let inventory = await InstalledApps.shared.list() else { return nil }
-            return Array(inventory.apps.prefix(limit))
-        }.value
-        guard let apps else {
-            return failure("app list is not available yet; bring Poki to the foreground and try again")
+        let inventory = await InstalledApps.shared.list()
+        let problem = await MainActor.run { InstalledApps.shared.lastProblem }
+        guard let inventory else {
+            return failure("this iPhone has not read its app list yet. Open Poki once while its computer is connected (or after Poki's runner has started), then try again",
+                           code: "app_list_unavailable")
         }
+        let apps = Array(inventory.apps.prefix(limit))
         let rows: [[String: Any]] = apps.map { app in
             var row: [String: Any] = ["id": app.id]
             if let name = app.name, !name.isEmpty { row["name"] = name }
@@ -86,29 +86,66 @@ enum LocalTools {
             if let type = app.type, !type.isEmpty { row["type"] = type }
             return row
         }
-        return answer([
+        let summary = inventory.fresh
+            ? "已读取 \(rows.count) 个 App"
+            : "读到最后一次 App 列表（\(rows.count) 个，更新于 \(iso(inventory.readAt))，可能不含刚安装的 App）"
+        var payload: [String: Any] = [
             "ok": true, "kind": "apps", "count": rows.count,
-            "apps": rows, "summary": "已读取 \(rows.count) 个 App"
-        ])
+            "fresh": inventory.fresh, "source": inventory.fresh ? "phone" : "cache",
+            "read_at": iso(inventory.readAt), "apps": rows, "summary": summary
+        ]
+        if !inventory.fresh, let problem, !problem.isEmpty { payload["problem"] = problem }
+        return answer(payload)
     }
 
     // MARK: clipboard_get
+
+    /// What a clipboard read found. Pure, so the background rule is testable without a pasteboard.
+    enum ClipboardRead: Equatable {
+        case text(String)
+        case unavailable(String)
+        case empty
+    }
+
+    /// iOS refuses a backgrounded app's pasteboard read and answers nil, which looks exactly like an
+    /// empty clipboard. The app's state separates them; a clipboard that says it holds strings but
+    /// hands over none is the system refusing the paste as well.
+    static func clipboardRead(text: String?, hasStrings: Bool, isActive: Bool) -> ClipboardRead {
+        if let text, !text.isEmpty { return .text(text) }
+        if !isActive {
+            return .unavailable("Poki 不在前台，iOS 不允许读取剪贴板。请在 iPhone 上打开 Poki 后再读取剪贴板")
+        }
+        if hasStrings {
+            return .unavailable("剪贴板里有文字，但 iOS 还没有允许 Poki 粘贴。请在 Poki 里允许粘贴后重试")
+        }
+        return .empty
+    }
 
     private static let clipboardGet = HostTool(
         name: "clipboard_get",
         description: "Read the iPhone clipboard as text. No screen read and no unlock. iOS may ask the owner to allow pasting the first time.",
         schemaJSON: #"{"type":"object","properties":{},"additionalProperties":false}"#
     ) { _, _, _ in
-        guard let text = UIPasteboard.general.string else {
+        let snapshot = await MainActor.run { () -> (active: Bool, text: String?, hasStrings: Bool) in
+            let active = UIApplication.shared.applicationState == .active
+            // A background read is refused and can show a paste notice, so it is not attempted.
+            guard active else { return (false, nil, false) }
+            return (true, UIPasteboard.general.string, UIPasteboard.general.hasStrings)
+        }
+        switch clipboardRead(text: snapshot.text, hasStrings: snapshot.hasStrings, isActive: snapshot.active) {
+        case .text(let text):
+            return answer([
+                "ok": true,
+                "kind": "clipboard",
+                "text": text,
+                "characters": text.count,
+                "summary": "剪贴板有 \(text.count) 个字符"
+            ])
+        case .unavailable(let message):
+            return failure(message, code: "clipboard_unavailable")
+        case .empty:
             return failure("the clipboard does not contain text")
         }
-        return answer([
-            "ok": true,
-            "kind": "clipboard",
-            "text": text,
-            "characters": text.count,
-            "summary": "剪贴板有 \(text.count) 个字符"
-        ])
     }
 
     // MARK: clipboard_set
@@ -133,9 +170,65 @@ enum LocalTools {
 
     // MARK: calendar_query
 
+    /// One calendar row as calendar_query answers it, kept apart from EventKit so the de-duplication
+    /// rules can be exercised by tests without a calendar store.
+    struct CalendarEventRow: Equatable {
+        var id: String
+        var title: String
+        var start: Date
+        var end: Date
+        var calendar: String
+        var location: String
+        var allDay: Bool
+    }
+
+    /// EventKit can return the same event more than once (one copy per source, or the same row
+    /// twice). A repeated non-empty eventIdentifier is dropped; otherwise rows that agree on title,
+    /// start, end, all_day and location are the same event and only the first is kept. Different
+    /// titles or any different time stay separate, so legal back-to-back or parallel events survive.
+    /// When a duplicate pair differs only in how much EventKit filled in, the kept row takes the
+    /// other's non-empty id, calendar and location; its position is kept so the answer stays sorted.
+    static func dedupeCalendarEvents(_ rows: [CalendarEventRow]) -> (rows: [CalendarEventRow], duplicatesRemoved: Int) {
+        func key(_ row: CalendarEventRow) -> String {
+            [
+                row.title.trimmingCharacters(in: .whitespacesAndNewlines),
+                String(row.start.timeIntervalSince1970.bitPattern),
+                String(row.end.timeIntervalSince1970.bitPattern),
+                row.allDay ? "1" : "0",
+                row.location.trimmingCharacters(in: .whitespacesAndNewlines)
+            ].joined(separator: "\u{1F}")
+        }
+        var kept: [CalendarEventRow] = []
+        var keptByKey: [String: Int] = [:]
+        var seenIDs: Set<String> = []
+        var removed = 0
+        for row in rows {
+            if !row.id.isEmpty, !seenIDs.insert(row.id).inserted {
+                removed += 1
+                continue
+            }
+            let field = key(row)
+            if let existing = keptByKey[field] {
+                removed += 1
+                var keeper = kept[existing]
+                if keeper.id.isEmpty, !row.id.isEmpty {
+                    keeper.id = row.id
+                    seenIDs.insert(row.id)
+                }
+                if keeper.calendar.isEmpty { keeper.calendar = row.calendar }
+                if keeper.location.isEmpty { keeper.location = row.location }
+                kept[existing] = keeper
+                continue
+            }
+            keptByKey[field] = kept.count
+            kept.append(row)
+        }
+        return (kept, removed)
+    }
+
     private static let calendarQuery = HostTool(
         name: "calendar_query",
-        description: "List calendar events in the next N days (default 7, max 60). No screen read and no unlock. Answers with title, start, end, calendar and location.",
+        description: "List calendar events in the next N days (default 7, max 60). No screen read and no unlock. Answers with title, start, end, calendar and location; identical events EventKit returns twice are collapsed and duplicates_removed says how many were dropped.",
         schemaJSON: #"{"type":"object","properties":{"days":{"type":"integer","minimum":1,"maximum":60},"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":false}"#
     ) { arguments, _, _ in
         let args = parse(arguments)
@@ -146,24 +239,43 @@ enum LocalTools {
         let start = Date()
         let end = Calendar.current.date(byAdding: .day, value: days, to: start) ?? start.addingTimeInterval(7 * 86400)
         let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
-        let events = store.events(matching: predicate)
-            .sorted { $0.startDate < $1.startDate }
-            .prefix(limit)
-        let rows: [[String: Any]] = events.map { event in
+        let fetched = store.events(matching: predicate).sorted { left, right in
+            if left.startDate != right.startDate { return left.startDate < right.startDate }
+            let leftTitle = left.title ?? "", rightTitle = right.title ?? ""
+            if leftTitle != rightTitle { return leftTitle < rightTitle }
+            return (left.eventIdentifier ?? "") < (right.eventIdentifier ?? "")
+        }
+        let deduped = dedupeCalendarEvents(fetched.map { event in
+            CalendarEventRow(
+                id: event.eventIdentifier ?? "",
+                title: event.title ?? "",
+                start: event.startDate,
+                end: event.endDate,
+                calendar: event.calendar?.title ?? "",
+                location: event.location ?? "",
+                allDay: event.isAllDay
+            )
+        })
+        let rows: [[String: Any]] = deduped.rows.prefix(limit).map { event in
             [
-                "id": event.eventIdentifier ?? "",
-                "title": event.title ?? "",
-                "start": iso(event.startDate),
-                "end": iso(event.endDate),
-                "calendar": event.calendar?.title ?? "",
-                "location": event.location ?? "",
-                "all_day": event.isAllDay
+                "id": event.id,
+                "title": event.title,
+                "start": iso(event.start),
+                "end": iso(event.end),
+                "calendar": event.calendar,
+                "location": event.location,
+                "all_day": event.allDay
             ]
         }
+        let dedupeNote = deduped.duplicatesRemoved > 0 ? "，已去除 \(deduped.duplicatesRemoved) 个重复日程" : ""
         let summary = rows.isEmpty
             ? "未来 \(days) 天没有日程"
-            : "未来 \(days) 天有 \(rows.count) 个日程，最近的是 \(rows[0]["title"] as? String ?? "") \(rows[0]["start"] as? String ?? "")"
-        return answer(["ok": true, "kind": "calendar", "count": rows.count, "events": rows, "summary": summary])
+            : "未来 \(days) 天有 \(rows.count) 个日程\(dedupeNote)，最近的是 \(rows[0]["title"] as? String ?? "") \(rows[0]["start"] as? String ?? "")"
+        return answer([
+            "ok": true, "kind": "calendar", "count": rows.count,
+            "raw_count": fetched.count, "duplicates_removed": deduped.duplicatesRemoved,
+            "events": rows, "summary": summary
+        ])
     }
 
     // MARK: calendar_create
@@ -781,18 +893,77 @@ enum LocalTools {
 
     // MARK: music_play
 
+    /// One way to read a song request. `artist` is nil for a single token that may name a title,
+    /// an artist or an album.
+    struct MusicSearchPlan: Equatable {
+        var title: String
+        var artist: String?
+    }
+
+    /// How a request that means "this artist's that song" is split. "周杰伦的晴天" names the title
+    /// last; with spaces ("晴天 周杰伦") both orders are tried, so a title and an artist must match
+    /// together and a loose single-word search never plays a different song.
+    static func musicSearchPlans(_ raw: String) -> [MusicSearchPlan] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let byDe = trimmed.components(separatedBy: "的")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if byDe.count >= 2, let title = byDe.last {
+            return [MusicSearchPlan(title: title, artist: byDe.dropLast().joined(separator: "的"))]
+        }
+        let words = trimmed.components(separatedBy: .whitespacesAndNewlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if words.count >= 2 {
+            var plans = [
+                MusicSearchPlan(title: words[words.count - 1], artist: words.dropLast().joined(separator: " ")),
+                MusicSearchPlan(title: words[0], artist: words.dropFirst().joined(separator: " "))
+            ]
+            if words.count >= 3 {
+                // "Taylor Swift Love Story": the last two words are the title, the rest the artist.
+                let split = words.count - 2
+                plans.append(MusicSearchPlan(title: words[split...].joined(separator: " "),
+                                             artist: words[..<split].joined(separator: " ")))
+            }
+            return plans
+        }
+        return [MusicSearchPlan(title: trimmed, artist: nil)]
+    }
+
+    /// music_play only reports success when the player says it is playing the track it queued.
+    /// A queue alone, a stopped or paused player, or a different now-playing title is not playback.
+    static func musicPlaybackVerdict(playerState: String, nowPlayingTitle: String, expectedTitle: String) -> (ok: Bool, code: String, error: String) {
+        let expected = expectedTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let now = nowPlayingTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard playerState == "playing" else {
+            return (false, "playback_unconfirmed",
+                    "the Music app did not start playback (player state: \(playerState)); the song may be iCloud-only, or the Music app needs the owner's attention — nothing is confirmed playing")
+        }
+        guard !now.isEmpty else {
+            return (false, "playback_unconfirmed",
+                    "the Music app reports playing but not which track; ask the owner to check the iPhone")
+        }
+        if !expected.isEmpty, !now.contains(expected), !expected.contains(now) {
+            return (false, "playback_mismatch",
+                    "the Music app is playing \"\(nowPlayingTitle)\" instead of \"\(expectedTitle)\"")
+        }
+        return (true, "", "")
+    }
+
     private static let musicPlay = HostTool(
         name: "music_play",
-        description: "Search the iPhone media library by song title, artist or album and start playing the matches. May ask for media library access. Returns state=playing_requested with track metadata; it does not claim audio actually started. No screen read and no unlock.",
+        description: "Search the iPhone media library by song title, artist or album and ask the Music app to play. May ask for media library access. A request that names both an artist and a song (周杰伦的晴天, 晴天 周杰伦) must match both together, never another song by that artist. Success is reported only when the player confirms it is playing the matched track; otherwise ok=false with code no_match, permission_denied, playback_unconfirmed or playback_mismatch and a clear error. state=playing_requested only marks a queue handed to the player. No screen read and no unlock.",
         schemaJSON: #"{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":120},"limit":{"type":"integer","minimum":1,"maximum":30}},"required":["query"],"additionalProperties":false}"#
     ) { arguments, _, _ in
         let args = parse(arguments)
         let raw = ((args["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return failure("query is empty") }
+        guard !raw.isEmpty else { return failure("query is empty", code: "bad_request") }
         let limit = min(30, max(1, int(args["limit"]) ?? 20))
         guard await musicAccess() else {
-            return failure("music access denied: allow Poki to access Apple Music in iPhone Settings")
+            return failure("music access denied: allow Poki to access Apple Music in iPhone Settings", code: "permission_denied")
         }
+        let plans = musicSearchPlans(raw)
         let outcome: [String: Any] = await MainActor.run { () -> [String: Any] in
             var seen = Set<MPMediaEntityPersistentID>()
             var items: [MPMediaItem] = []
@@ -804,40 +975,45 @@ enum LocalTools {
                     if items.count >= limit { return }
                 }
             }
-            let parts = raw.components(separatedBy: "的").filter { !$0.isEmpty }
-            // “周杰伦的晴天” must prefer 晴天 by 周杰伦, not an arbitrary
-            // 周杰伦 song. An AND predicate does that in one pass.
-            if parts.count >= 2, let title = parts.last {
-                let artist = parts.dropLast().joined(separator: "的")
+            // A title and an artist must match together: an AND search keeps 周杰伦's 晴天 from
+            // becoming another song by 周杰伦, or someone else's 晴天.
+            for plan in plans where plan.artist?.isEmpty == false {
                 let combined = MPMediaQuery.songs()
                 combined.addFilterPredicate(MPMediaPropertyPredicate(
-                    value: title, forProperty: MPMediaItemPropertyTitle, comparisonType: .contains))
+                    value: plan.title, forProperty: MPMediaItemPropertyTitle, comparisonType: .contains))
                 combined.addFilterPredicate(MPMediaPropertyPredicate(
-                    value: artist, forProperty: MPMediaItemPropertyArtist, comparisonType: .contains))
+                    value: plan.artist ?? "", forProperty: MPMediaItemPropertyArtist, comparisonType: .contains))
                 collect(combined)
+                if items.count >= limit { break }
             }
-            if items.count < limit {
+            // The whole request as one phrase (an English title with a space, for instance). Its
+            // words are never searched one by one: "周杰伦 晴天" must not become another 周杰伦 song.
+            if items.isEmpty, !raw.isEmpty, items.count < limit {
                 let properties: [String] = [
                     MPMediaItemPropertyTitle,
                     MPMediaItemPropertyArtist,
                     MPMediaItemPropertyAlbumTitle,
                 ]
-                search: for token in [raw] + parts {
-                    for property in properties {
-                        let query = MPMediaQuery.songs()
-                        query.addFilterPredicate(MPMediaPropertyPredicate(
-                            value: token, forProperty: property, comparisonType: .contains))
-                        for item in query.items ?? [] {
-                            if seen.insert(item.persistentID).inserted {
-                                items.append(item)
-                            }
-                            if items.count >= limit { break search }
+                search: for property in properties {
+                    let query = MPMediaQuery.songs()
+                    query.addFilterPredicate(MPMediaPropertyPredicate(
+                        value: raw, forProperty: property, comparisonType: .contains))
+                    for item in query.items ?? [] {
+                        if seen.insert(item.persistentID).inserted {
+                            items.append(item)
                         }
+                        if items.count >= limit { break search }
                     }
                 }
             }
             guard let first = items.first else {
-                return ["ok": false, "code": "no_match", "error": "媒体库里没有找到“\(raw)”"]
+                let named: String
+                if let plan = plans.first, plans.count == 1, let artist = plan.artist, !artist.isEmpty {
+                    named = "「\(artist)」的「\(plan.title)」"
+                } else {
+                    named = "「\(raw)」"
+                }
+                return ["ok": false, "code": "no_match", "error": "媒体库里没有找到\(named)；没有播放任何歌曲"]
             }
             let player = MPMusicPlayerController.systemMusicPlayer
             player.setQueue(with: MPMediaItemCollection(items: items))
@@ -854,15 +1030,46 @@ enum LocalTools {
             let artist = first.artist ?? ""
             let suffix = items.count > 1 ? "（共匹配 \(items.count) 首）" : ""
             return [
-                "ok": true, "kind": "music", "state": "playing_requested",
+                "kind": "music", "state": "playing_requested",
                 "matched": items.count, "tracks": rows,
                 "summary": "已请求播放：\(title)" + (artist.isEmpty ? "" : " - \(artist)") + suffix,
+                "expected_title": title,
             ]
         }
-        if (outcome["code"] as? String) == "no_match" {
-            return failure(outcome["error"] as? String ?? "媒体库里没有找到匹配歌曲")
+        if let code = outcome["code"] as? String, code == "no_match" {
+            return failure(outcome["error"] as? String ?? "媒体库里没有找到匹配歌曲", code: code)
         }
-        return answer(outcome)
+        guard let expected = outcome["expected_title"] as? String else {
+            return failure("could not read the matched track after queuing it", code: "playback_unconfirmed")
+        }
+        // Give the player time to start, then believe only what it reports. A queue that never
+        // starts, or one playing another track, is not success.
+        var observed = (state: "unknown", title: "")
+        var verdict = musicPlaybackVerdict(playerState: observed.state, nowPlayingTitle: observed.title, expectedTitle: expected)
+        for attempt in 0..<3 {
+            try? await Task.sleep(nanoseconds: attempt == 0 ? 400_000_000 : 700_000_000)
+            observed = await MainActor.run { () -> (state: String, title: String) in
+                let player = MPMusicPlayerController.systemMusicPlayer
+                return (playbackStateName(player.playbackState), player.nowPlayingItem?.title ?? "")
+            }
+            verdict = musicPlaybackVerdict(playerState: observed.state, nowPlayingTitle: observed.title, expectedTitle: expected)
+            if verdict.ok { break }
+        }
+        guard verdict.ok else {
+            var payload = outcome
+            payload["code"] = verdict.code
+            payload["error"] = verdict.error
+            payload["playback_state"] = observed.state
+            payload["now_playing_title"] = observed.title
+            return errorAnswer(payload)
+        }
+        var payload = outcome
+        payload["ok"] = true
+        payload["state"] = "playing"
+        payload["verified"] = true
+        payload["playback_state"] = observed.state
+        payload["summary"] = (outcome["summary"] as? String ?? "已在 iPhone 音乐中开始播放") + "（播放器已确认）"
+        return answer(payload)
     }
 
     // MARK: weather_now
@@ -1402,8 +1609,19 @@ enum LocalTools {
         return PokiCore.ToolAnswer(text: text, jpeg: nil, isError: false)
     }
 
-    private static func failure(_ message: String) -> PokiCore.ToolAnswer {
-        let text = (try? JSONSerialization.data(withJSONObject: ["ok": false, "error": message], options: [.sortedKeys]))
+    private static func failure(_ message: String, code: String? = nil) -> PokiCore.ToolAnswer {
+        var object: [String: Any] = ["ok": false, "error": message]
+        if let code { object["code"] = code }
+        let text = (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "{\"ok\":false,\"error\":\"error\"}"
+        return PokiCore.ToolAnswer(text: text, jpeg: nil, isError: true)
+    }
+
+    /// A failed answer that still carries the detail it learned (matched count, player state).
+    private static func errorAnswer(_ object: [String: Any]) -> PokiCore.ToolAnswer {
+        var payload = object
+        payload["ok"] = false
+        let text = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{\"ok\":false,\"error\":\"error\"}"
         return PokiCore.ToolAnswer(text: text, jpeg: nil, isError: true)
     }

@@ -108,21 +108,28 @@ extension KnownApps {
     static func installedLaunchID(_ given: String, isInstalled: (String) -> Bool = isInstalledOnPhone) -> String? {
         let name = given.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return nil }
+        // The phone's own current list first.
         if let installedID = DynamicApps.currentInstalledID(forID: name) { return installedID }
+        if let known = find(name) {
+            if let current = known.ids.first(where: { DynamicApps.currentInstalledID(forID: $0) != nil }) { return current }
+            // An id Poki knows is the id, whichever field it came from: launch is the check, and the
+            // runner reports whether the app is really there.
+            if known.ids.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) { return name }
+            if let installed = known.ids.first(where: isInstalled) { return installed }
+            // The edition the phone's kept list names, when the primary one is not the one installed.
+            if let listed = known.ids.first(where: { DynamicApps.name(forID: $0) != nil }) { return listed }
+            // Without a current app list and with iOS's private lookup saying nothing (iOS 27), the
+            // known app's id is still the best answer; refusing here was what stopped 微信 launching.
+            return known.id
+        }
         let identifier = NSSelectorFromString("bundleIdentifier")
         if let proxy = installedAppProxy(name), proxy.responds(to: identifier),
            let installedID = proxy.perform(identifier)?.takeUnretainedValue() as? String, installedID == name {
             return installedID
         }
         if isInstalled(name) { return name }
-        if let id = byName[name.lowercased()], let app = byID[id.lowercased()],
-           let installed = app.ids.first(where: { DynamicApps.currentInstalledID(forID: $0) != nil })
-            ?? app.ids.first(where: isInstalled) {
-            return installed
-        }
-        if let id = DynamicApps.currentID(forName: name) { return id }
-        guard let id = DynamicApps.id(forName: name), isInstalled(id) else { return nil }
-        return id
+        // A name from the list kept at launch (no live refresh this run): its id is what to launch.
+        return DynamicApps.id(forName: name)
     }
 
     static func isInstalledOnPhone(_ id: String) -> Bool {
