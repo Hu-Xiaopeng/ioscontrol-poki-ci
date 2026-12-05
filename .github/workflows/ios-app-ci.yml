@@ -1,0 +1,14 @@
+name: iOS app CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/ios-app.yml
+    with:
+      version: "0.5.2"
+      build: "2"
