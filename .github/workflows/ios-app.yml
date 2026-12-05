@@ -239,7 +239,7 @@ jobs:
           mkdir -p build out
           VERSION="${RELEASE_VERSION:-$(cat native/ios-app/VERSION)}"
           BUILD="${RELEASE_BUILD:-${{ github.run_number }}}"
-          for edition in local external; do
+          for edition in external; do
             project=Poki
             ipa=Poki-unsigned.ipa
             if [ "$edition" = external ]; then project=PokiExternal; ipa=Poki-external-unsigned.ipa; fi
